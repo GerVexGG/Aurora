@@ -24,6 +24,13 @@ function makeProc(
   };
 }
 
+test("unavailable CPU samples sort behind an observed idle process in both directions", () => {
+  const waiting = makeProc({ pid: 1, name: "new.exe", cpu_usage: null });
+  const idle = makeProc({ pid: 2, name: "idle.exe", cpu_usage: 0 });
+  assert.ok(compareProcessItems(waiting, idle, "cpu", false) > 0);
+  assert.ok(compareProcessItems(waiting, idle, "cpu", true) > 0);
+});
+
 test("polling updates live metrics without replacing ranked rows or open branches", () => {
   const root = makeProc({ pid: 35, name: "explorer.exe", start_time: 100, cpu_usage: 2 });
   const app = makeProc({ pid: 36, name: "app.exe", start_time: 101, parent_pid: root.pid });

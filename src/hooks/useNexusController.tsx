@@ -15,6 +15,7 @@ import {
   type ProcessItem,
   type ProcessSortKey,
   type ProcessTargetIdentity,
+  type ProcessTerminationReport,
   type DiagnosticsReport,
   type TelemetrySnapshot,
   copyTextToClipboard,
@@ -24,6 +25,7 @@ import {
   getTempBadgeStyle,
 } from "../lib/studio";
 import { getProcessIdentityKey, toProcessTargetIdentity } from "../lib/processTree";
+import type { ExactProcess, ProcessChoice, ProcessPane } from "../lib/processIntelligence";
 import { appendNetworkSample, type NetworkSpeedSample } from "../lib/networkHistory";
 import { useStorageScanner } from "./useStorageScanner";
 import { useStartupManager } from "./useStartupManager";
@@ -35,6 +37,14 @@ export function useNexusController() {
   const windowVisible = useMainWindowVisible();
   const navigation = useWorkspaceNavigation();
   const { activeTab, setActiveTab } = navigation;
+  const [serviceDestination,setServiceDestination] = useState<{name?:string;pid?:number}>();
+  const [appDestination,setAppDestination] = useState<string>();
+  const consumeServiceDestination = useCallback(() => setServiceDestination(undefined), []);
+  const openService = (destination:{name?:string;pid?:number}) => {
+    setServiceDestination(destination);setActiveTab("services");
+  };
+  const openAppFromService = (id:string) => { setAppDestination(id);setActiveTab("apps"); };
+
   const [externalRtt, setExternalRtt] = useState<RttSample[]>([]);
   const networkJitter = useMemo(() => summarizeRtt(externalRtt).jitterMs, [externalRtt]);
   const [metricsReady, setMetricsReady] = useState(false);
@@ -51,7 +61,7 @@ export function useNexusController() {
     disk_total_gb: 0,
     net_rx_kbps: 0,
     net_tx_kbps: 0,
-    net_ping_ms: 0,
+    net_ping_ms: null,
     net_ping_method: "",
   });
   const [history, setHistory] = useState<Array<HistoryPoint & { capturedAt: number }>>([]);
@@ -92,10 +102,19 @@ export function useNexusController() {
   });
 
   // Состояние модуля Process Explorer (Диспетчер процессов)
-  const [processes, setProcesses] = useState<ProcessItem[]>([]);
+  const [rawProcesses, setProcesses] = useState<ProcessItem[]>([]);
+  const [processIcons, setProcessIcons] = useState(() => new Map<string, string | null>());
+  const processIconsLoading = useRef(false);
+  const processes = useMemo(() => rawProcesses.map(process => {
+    const icon = processIcons.get(process.exe_path.toLowerCase());
+    return icon ? { ...process, icon_base64: icon } : process;
+  }), [rawProcesses, processIcons]);
   const [processSearch, setProcessSearchValue] = useState("");
   const [networkProcessPid, setNetworkProcessPid] = useState<number | null>(null);
-  const networkProcessRequest = useRef<number | null>(null);
+  const networkProcessRequest = useRef<{ pid: number; startTime?: number; creationFiletime?: string } | null>(null);
+  const [processPane, setProcessPane] = useState<ProcessPane>("processes");
+  const [processGroup, setProcessGroup] = useState<ProcessChoice[]>([]);
+  const [processHistoryRequest, setProcessHistoryRequest] = useState<{ target: ExactProcess; name: string; recording?: string } | null>(null);
   const [processAutoRefresh, setProcessAutoRefresh] = useState<boolean>(true);
   const [processSortKey, setProcessSortKey] = useState<ProcessSortKey>("name");
   const [processSortDesc, setProcessSortDesc] = useState<boolean>(false);
@@ -115,18 +134,10 @@ export function useNexusController() {
   const selectedAdapterRef = useRef<string | null>(null);
   const networkRequestId = useRef(0);
   selectedAdapterRef.current = selectedAdapterId;
-  const [suspendedProcessKeys, setSuspendedProcessKeys] = useState<string[]>([]);
+  const isProcessSuspended = useCallback((process: ProcessItem) => process.status === "Приостановлен", []);
   const suspendedPids = useMemo(
-    () =>
-      suspendedProcessKeys
-        .map((key) => Number(key.split(":", 1)[0]))
-        .filter((pid) => Number.isFinite(pid) && pid > 0),
-    [suspendedProcessKeys]
-  );
-  const isProcessSuspended = useCallback(
-    (proc: Pick<ProcessItem, "pid" | "start_time" | "name">) =>
-      suspendedProcessKeys.includes(getProcessIdentityKey(proc)),
-    [suspendedProcessKeys]
+    () => processes.filter(isProcessSuspended).map(process => process.pid),
+    [processes, isProcessSuspended],
   );
   const [processMenu, setProcessMenu] = useState<ProcessContextMenuState | null>(null);
   const processMenuRef = useRef<ProcessContextMenuState | null>(null);
@@ -182,25 +193,21 @@ export function useNexusController() {
   }, []);
 
   // Опрос списка процессов (Process Explorer) с интервалом автообновления
-  const fetchProcesses = useCallback(() => {
+  const fetchProcesses = useCallback((force = false) => {
     if (processRequest.current) return processRequest.current;
     setProcessLoading(true);
-    const request = invoke<ProcessItem[]>("get_process_list")
+    const request = invoke<ProcessItem[]>("get_process_list", { force })
       .then((list) => {
         setProcesses(list);
         setProcessLoadError(null);
         const requestedPid = networkProcessRequest.current;
         if (requestedPid !== null) {
-          const requestedProcess = list.find((process) => process.pid === requestedPid);
+          const requestedProcess = list.find(process => process.pid === requestedPid.pid &&
+            (requestedPid.startTime === undefined || process.start_time === requestedPid.startTime) &&
+            (requestedPid.creationFiletime === undefined || process.creation_filetime === requestedPid.creationFiletime));
           setSelectedProcessKey(requestedProcess ? getProcessIdentityKey(requestedProcess) : null);
           networkProcessRequest.current = null;
         }
-        setSuspendedProcessKeys((previous) => {
-          if (previous.length === 0) return previous;
-          const activeKeys = new Set(list.map(getProcessIdentityKey));
-          const next = previous.filter((key) => activeKeys.has(key));
-          return next.length === previous.length ? previous : next;
-        });
       })
       .catch((err) => setProcessLoadError(String(err)))
       .finally(() => {
@@ -212,14 +219,32 @@ export function useNexusController() {
   }, []);
 
   useEffect(() => {
-    if (windowVisible && activeTab === "processes") void fetchProcesses();
-  }, [windowVisible, activeTab, fetchProcesses]);
+    if (windowVisible && activeTab === "processes" && processPane !== "background") void fetchProcesses();
+  }, [windowVisible, activeTab, processPane, fetchProcesses]);
 
   useEffect(() => {
-    if (!windowVisible || activeTab !== "processes" || !processAutoRefresh) return;
+    if (!windowVisible || activeTab !== "processes" || processPane !== "processes" || !processAutoRefresh) return;
     const interval = window.setInterval(() => void fetchProcesses(), PROCESS_REFRESH_MS);
     return () => window.clearInterval(interval);
-  }, [windowVisible, activeTab, processAutoRefresh, fetchProcesses]);
+  }, [windowVisible, activeTab, processPane, processAutoRefresh, fetchProcesses]);
+
+  useEffect(() => {
+    if (!windowVisible || activeTab !== "processes" || processPane !== "processes" || processIconsLoading.current) return;
+    const paths = [...new Set(rawProcesses.map(process => process.exe_path.toLowerCase()).filter(Boolean))]
+      .sort().slice(0, 512);
+    const missing = paths.filter(path => !processIcons.has(path));
+    if (!missing.length) return;
+    processIconsLoading.current = true;
+    void invoke<Record<string, string | null>>("get_process_icons", { paths: missing })
+      .then(icons => {
+        if (!Object.keys(icons).length) return;
+        setProcessIcons(previous => new Map(
+          [...previous.entries(), ...Object.entries(icons)].slice(-512)
+        ));
+      })
+      .catch(() => undefined)
+      .finally(() => { processIconsLoading.current = false; });
+  }, [windowVisible, activeTab, processPane, rawProcesses, processIcons]);
 
   const setProcessSearch = useCallback((value: string) => {
     networkProcessRequest.current = null;
@@ -227,16 +252,39 @@ export function useNexusController() {
     setProcessSearchValue(value);
   }, []);
 
-  const openProcessFromNetwork = useCallback((pid: number) => {
-    networkProcessRequest.current = pid;
+  const openProcessTarget = useCallback((pid: number, startTime?: number, creationFiletime?: string) => {
+    networkProcessRequest.current = { pid, startTime, creationFiletime };
     setNetworkProcessPid(pid);
     setProcessSearchValue(String(pid));
     setSelectedProcessKey(null);
+    setProcessHistoryRequest(null);
+    setProcessPane("processes");
     setActiveTab("processes");
-  }, []);
+    void fetchProcesses();
+  }, [setActiveTab, fetchProcesses]);
+
+  const openProcessHistory = useCallback((target: ExactProcess, name: string, recording?: string) => {
+    if (!recording) {
+      openProcessTarget(target.pid, undefined, target.creation_filetime);
+    } else {
+      networkProcessRequest.current = null;
+      setSelectedProcessKey(null);
+      setProcessPane("processes");
+      setActiveTab("processes");
+    }
+    setProcessHistoryRequest({ target, name, recording });
+  }, [openProcessTarget, setActiveTab]);
+
+  const openProcessRecording = useCallback((group: ProcessChoice[]) => {
+    setProcessGroup(group);
+    setProcessPane("recordings");
+    setActiveTab("processes");
+  }, [setActiveTab]);
+  const openProcessFromNetwork = useCallback((pid: number) => openProcessTarget(pid), [openProcessTarget]);
 
   const selectProcess = useCallback((process: ProcessItem | null) => {
     networkProcessRequest.current = null;
+    setProcessHistoryRequest(null);
     setSelectedProcessKey(process ? getProcessIdentityKey(process) : null);
   }, []);
 
@@ -326,8 +374,7 @@ export function useNexusController() {
       setProcessActionBusy(true);
       setProcessMenu(null);
       setProcessError(null);
-      const identityKey = getProcessIdentityKey(proc);
-      const isSuspended = suspendedProcessKeys.includes(identityKey) || proc.status === "Приостановлен";
+      const isSuspended = isProcessSuspended(proc);
       const target = toProcessTargetIdentity(proc);
       try {
         if (isSuspended) {
@@ -335,14 +382,9 @@ export function useNexusController() {
         } else {
           await invoke("suspend_process", { target, suspend: true });
         }
-        setSuspendedProcessKeys((prev) =>
-          isSuspended ? prev.filter((k) => k !== identityKey) : [...prev, identityKey]
-        );
-        showProcessNotice(
-          isSuspended
-            ? `Процесс ${proc.name} (PID ${proc.pid}) возобновлён`
-            : `Процесс ${proc.name} (PID ${proc.pid}) заморожен`
-        );
+        await processRequest.current;
+        await fetchProcesses(true);
+        showProcessNotice(isSuspended ? "Приостановка AURORA снята" : "Процесс приостановлен AURORA");
       } catch (err) {
         setProcessError(String(err));
       } finally {
@@ -350,7 +392,7 @@ export function useNexusController() {
         setProcessActionBusy(false);
       }
     },
-    [suspendedProcessKeys, showProcessNotice]
+    [fetchProcesses, isProcessSuspended, showProcessNotice]
   );
 
   const handleProcessKill = useCallback(
@@ -363,23 +405,29 @@ export function useNexusController() {
       const target = toProcessTargetIdentity(proc);
       const targets = tree ? explicitTargets ?? [target] : [target];
       try {
-        await invoke("kill_process", { target, tree, targets });
+        const report = await invoke<ProcessTerminationReport>("kill_process", { target, tree, targets });
         await processRequest.current;
-        const removedKeys = new Set(targets.map(getProcessIdentityKey));
-        setProcesses((prev) => prev.filter((p) => !removedKeys.has(getProcessIdentityKey(p))));
-        setSuspendedProcessKeys((prev) => prev.filter((k) => !removedKeys.has(k)));
-        showProcessNotice(
-          tree
-            ? `Завершено процессов ветки ${proc.name} (PID ${proc.pid}): ${targets.length}`
-            : `Процесс ${proc.name} (PID ${proc.pid}) завершён`
-        );
+        const gone = report.items.filter(item => item.outcome === "terminated" || item.outcome === "already_exited");
+        const ids = new Set(gone.map(item => item.pid));
+        const removedKeys = new Set(targets.filter(item => ids.has(item.pid)).map(getProcessIdentityKey));
+        setProcesses(previous => previous.filter(item => !removedKeys.has(getProcessIdentityKey(item))));
+        const terminated = gone.filter(item => item.outcome === "terminated").length;
+        const skipped = gone.length - terminated;
+        const failed = report.items.filter(item => item.outcome === "access_denied" || item.outcome === "error");
+        const summary = "Завершено " + terminated + " · уже завершились " + skipped;
+        if (failed.length) {
+          const details = failed.map(item => item.detail ?? ("PID " + item.pid)).join(". ");
+          setProcessError((report.status === "partial" ? "Частичный результат. " : "Процессы не завершены. ") + summary + ". " + details);
+        } else {
+          showProcessNotice(summary);
+        }
       } catch (err) {
         setProcessError(String(err));
         await processRequest.current;
       } finally {
         processAction.current = false;
         setProcessActionBusy(false);
-        void fetchProcesses();
+        void fetchProcesses(true);
       }
     },
     [fetchProcesses, showProcessNotice]
@@ -482,9 +530,13 @@ export function useNexusController() {
         invoke<HwmonStatusResponse>("get_hwmon_status"),
       ]);
       if (hwRequestGeneration.current !== generation) return;
-      if (telemetryRes.status === "fulfilled") {
+      const compatible = telemetryRes.status === "fulfilled" && statusRes.status === "fulfilled"
+        && telemetryRes.value.generation === statusRes.value.generation;
+      if (compatible && telemetryRes.status === "fulfilled") {
         setHwData(telemetryRes.value);
         if (telemetryRes.value.is_admin) setIsElevatedAdmin(true);
+      } else {
+        setHwData(null);
       }
       if (statusRes.status === "fulfilled") {
         setHwmonStatus(statusRes.value);
@@ -505,7 +557,6 @@ export function useNexusController() {
   // Автозагрузка данных при переходе между вкладками
   const { fetchStartupItems } = startup;
   const { fetchAvailableDrives } = storage;
-  const { handleAnalyzeCleanup, cleanupCategories } = cleanup;
   const { syncTimerFromBackend } = power;
 
   useEffect(() => {
@@ -513,12 +564,10 @@ export function useNexusController() {
       void fetchStartupItems();
     } else if (activeTab === "storage") {
       void fetchAvailableDrives();
-    } else if (activeTab === "cleanup" && cleanupCategories.length === 0) {
-      void handleAnalyzeCleanup();
     } else if (activeTab === "power") {
       void syncTimerFromBackend();
     }
-  }, [activeTab, fetchStartupItems, fetchAvailableDrives, handleAnalyzeCleanup, cleanupCategories.length, syncTimerFromBackend]);
+  }, [activeTab, fetchStartupItems, fetchAvailableDrives, syncTimerFromBackend]);
 
   const swapPercentage =
     metrics.swap_total_gb > 0
@@ -534,8 +583,8 @@ export function useNexusController() {
       : 0;
 
   const isNetworkActive = metrics.net_rx_kbps > 0.1 || metrics.net_tx_kbps > 0.1;
-  const isGatewayOnline = metrics.net_ping_ms > 0 && metrics.net_ping_ms < 999;
-  const pingStyle = getPingHudStyle(metrics.net_ping_ms);
+  const isGatewayOnline = metrics.net_ping_ms != null && metrics.net_ping_ms < 999;
+  const pingStyle = getPingHudStyle(metrics.net_ping_ms ?? 0);
   const rxParts = formatSpeedParts(metrics.net_rx_kbps);
   const txParts = formatSpeedParts(metrics.net_tx_kbps);
   const rxPulsePct =
@@ -547,7 +596,7 @@ export function useNexusController() {
       ? 0
       : Math.min(100, Math.max(8, Math.log10(metrics.net_tx_kbps + 1) * 25));
 
-  const cpuLoadStyles = getLoadBarStyles(metrics.cpu_usage, "cyan");
+  const cpuLoadStyles = getLoadBarStyles(metrics.cpu_usage ?? 0, "cyan");
   const ramLoadStyles = getLoadBarStyles(metrics.ram_percentage, "cyan");
   const diskLoadStyles = getLoadBarStyles(diskUsedPercentage, "cyan");
 
@@ -736,8 +785,11 @@ export function useNexusController() {
     selectProcess,
     networkProcessPid,
     openProcessFromNetwork,
-    suspendedPids,
+    openProcessFromApp: openProcessTarget,
+    processPane, setProcessPane, processGroup, processHistoryRequest, openProcessHistory, openProcessRecording,
+    serviceDestination, consumeServiceDestination, openService, appDestination, openAppFromService,
     isProcessSuspended,
+    suspendedPids,
     processMenu,
     setProcessMenu,
     processMenuRef,

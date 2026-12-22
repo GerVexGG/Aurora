@@ -1,4 +1,5 @@
 import type { RttSample } from "./latencyHistory";
+import type { CpuPackageUnavailable } from "./sensorSummary";
 import type { ReactNode, MouseEvent } from "react";
 import { motion, type Variants } from "framer-motion";
 import { getLoadBarStyles } from "./metricsFormatters";
@@ -19,7 +20,7 @@ export {
 } from "./metricsFormatters";
 
 export interface Metrics {
-  cpu_usage: number;
+  cpu_usage: number | null;
   ram_used_gb: number;
   ram_total_gb: number;
   ram_percentage: number;
@@ -29,7 +30,7 @@ export interface Metrics {
   disk_total_gb: number;
   net_rx_kbps: number;
   net_tx_kbps: number;
-  net_ping_ms: number;
+  net_ping_ms: number | null;
   net_ping_method?: string;
   net_ping_sample?: RttSample | null;
 }
@@ -113,12 +114,13 @@ export interface CpuTelemetry {
   name: string;
   package_temp_c: number | null;
   package_temp_sensor?: string | null;
+  package_temp_unavailable?: CpuPackageUnavailable | null;
   max_core_temp_c: number | null;
   avg_clock_mhz: number | null;
   power_watts: number | null;
   voltage_v: number | null;
   core_temps: CoreTemp[];
-  usage_percent?: number;
+  usage_percent?: number | null;
   base_clock_mhz?: number | null;
   physical_cores?: number;
   logical_cores?: number;
@@ -207,6 +209,7 @@ export interface NetworkHealthProbe {
 }
 
 export interface NetworkOptimizerStatus {
+  can_modify: boolean;
   packet_priority_enabled: boolean;
   packet_priority_has_backup: boolean;
   ethernet_tuned: boolean;
@@ -274,6 +277,10 @@ export interface TempSensorItem {
 
 export interface StorageTempItem {
   name: string;
+  device_id?: number | null;
+  temperature_kind?: "nvme_composite" | "smart_current" | null;
+  temperature_source?: string | null;
+  temperature_channels?: { index: number; name: string; kind: "sensor" | "warning_limit" | "critical_limit"; temp_c: number }[];
   temp_c: number | null;
   used_percent: number | null;
 }
@@ -282,6 +289,8 @@ export interface HardwareTelemetry {
   is_admin: boolean;
   sidecar_online: boolean;
   timestamp_ms: number;
+  generation?: number;
+  partial?: boolean;
   telemetry_stale?: boolean;
   sample_age_ms?: number | null;
   cpu: CpuTelemetry;
@@ -295,6 +304,7 @@ export interface HardwareTelemetry {
 export type HwmonStatus = "ready" | "restarting" | "driver_blocked" | "offline";
 
 export interface HwmonStatusResponse {
+  generation?: number;
   status: HwmonStatus;
   restart_count: number;
   last_error: string | null;
@@ -304,7 +314,7 @@ export interface HwmonStatusResponse {
 
 export interface TelemetrySnapshot {
   timestamp: number;
-  cpu_usage: number;
+  cpu_usage: number | null;
   cpu_temp: number | null;
   gpu_usage: number | null;
   gpu_temp: number | null;
@@ -326,28 +336,20 @@ export interface DiagnosticsReport {
 }
 
 export interface CleanupCategory {
-  id: string;
-  name: string;
-  description: string;
-  paths_hint: string;
-  size_bytes: number;
-  files_count: number;
-  requires_admin: boolean;
+  id:string;name:string;description:string;paths_hint:string;size_bytes:number;files_count:number;requires_admin:boolean;
+  mode:"delete"|"preview"|"windows";kind:string;effect:string;min_age_days:number;
+  allocated_bytes:number|null;estimate_bytes:number;eligible_count:number;skipped:CleanupSkips;partial:boolean;
+  coverage?: "complete" | "partial" | "unavailable" | "empty";
 }
-
+export interface CleanupSkips {
+  access:number;busy:number;protected:number;error:number;missing:number;changed:number;unverified:number;duplicate:number;
+}
 export interface CleanupCategoryReport {
-  id: string;
-  name: string;
-  deleted_files: number;
-  skipped_files: number;
-  freed_bytes: number;
+  id:string;name:string;deleted:number;logical_bytes:number;allocated_bytes:number;skipped:CleanupSkips;
 }
-
 export interface CleanupReport {
-  deleted_files_count: number;
-  skipped_files_count: number;
-  freed_bytes: number;
-  categories: CleanupCategoryReport[];
+  id:string;requested:number;deleted:number;logical_bytes:number;allocated_bytes:number;unprocessed:number;cancelled:boolean;elapsed_ms:number;
+  drive_changes:{drive:string;before:number;after:number}[];categories:CleanupCategoryReport[];
 }
 
 export interface ProcessItem {
@@ -356,7 +358,7 @@ export interface ProcessItem {
   parent_pid: number | null;
   name: string;
   exe_path: string;
-  cpu_usage: number;
+  cpu_usage: number | null;
   memory_mb: number;
   disk_read_bytes_sec: number;
   disk_write_bytes_sec: number;
@@ -364,10 +366,11 @@ export interface ProcessItem {
   disk_error_code?: number;
   run_time_sec: number;
   start_time: number;
-  thread_count: number;
-  handle_count: number;
+  creation_filetime?: string;
+  thread_count: number | null;
+  handle_count: number | null;
   status: string;
-  icon_base64: string | null;
+  icon_base64?: string | null;
   owner?: string | null;
   description?: string | null;
 }
@@ -375,25 +378,14 @@ export interface ProcessItem {
 export interface ProcessTargetIdentity {
   pid: number;
   start_time: number;
+  creation_filetime?: string;
   name: string;
   exe_path?: string;
 }
 
-export function toProcessTargetIdentity(
-  proc: Pick<ProcessItem, "pid" | "start_time" | "name" | "exe_path">
-): ProcessTargetIdentity {
-  return {
-    pid: proc.pid,
-    start_time: proc.start_time,
-    name: proc.name,
-    exe_path: proc.exe_path || undefined,
-  };
-}
-
-export function getProcessIdentityKey(
-  proc: Pick<ProcessItem, "pid" | "start_time" | "name">
-): string {
-  return `${proc.pid}:${proc.start_time}:${proc.name.toLowerCase()}`;
+export interface ProcessTerminationReport {
+  status: "complete" | "partial" | "failed";
+  items: { pid: number; outcome: "terminated" | "already_exited" | "access_denied" | "error"; detail: string | null }[];
 }
 
 export interface ProcessDetails {
@@ -404,14 +396,15 @@ export interface ProcessDetails {
   exe_path: string;
   command_line: string;
   working_dir: string;
+  inspection_note: string | null;
   status: string;
   cpu_usage: number;
   memory_mb: number;
   virtual_memory_mb: number;
   run_time_sec: number;
   start_time: number;
-  thread_count: number;
-  handle_count: number;
+  thread_count: number | null;
+  handle_count: number | null;
   child_count: number;
   total_descendants?: number;
 }

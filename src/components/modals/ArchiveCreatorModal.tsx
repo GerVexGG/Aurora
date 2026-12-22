@@ -22,6 +22,8 @@ export interface ArchiveSourceItem {
   size_bytes: number;
   file_count: number;
   parent_dir: string;
+  partial: boolean;
+  proof: string | null;
 }
 
 export interface ArchiverCapabilities {
@@ -88,6 +90,7 @@ export function ArchiveCreatorModal({
   const [compression, setCompression] = useState<CompressionLevel>("normal");
 
   const [picking, setPicking] = useState<boolean>(false);
+  const [inspecting, setInspecting] = useState(false);
   const [creating, setCreating] = useState<boolean>(false);
   const [progress, setProgress] = useState<ArchiveProgressState | null>(null);
   const [result, setResult] = useState<ArchiveCreateResult | null>(null);
@@ -171,7 +174,9 @@ export function ArchiveCreatorModal({
 
   const mergeInspectedPaths = async (paths: string[]) => {
     if (paths.length === 0) return;
-    const inspected = await invoke<ArchiveSourceItem[]>("archive_inspect_paths", { paths });
+    setInspecting(true);
+    try {
+      const inspected = await invoke<ArchiveSourceItem[]>("archive_inspect_paths", { paths });
     setSources((prev) => {
       const existing = new Set(prev.map((p) => p.path.toLowerCase()));
       const merged = [...prev];
@@ -185,6 +190,7 @@ export function ArchiveCreatorModal({
     });
     setResult(null);
     setError(null);
+    } finally { setInspecting(false); }
   };
 
   const handleAddFiles = async () => {
@@ -237,6 +243,10 @@ export function ArchiveCreatorModal({
   };
 
   const handleCreateArchive = async () => {
+    if (sources.some(source => source.partial || !source.proof)) {
+      setError("Повторите анализ: предварительный обход завершился с неполным покрытием.");
+      return;
+    }
     if (sources.length === 0) {
       setError("Добавьте хотя бы один файл или папку");
       return;
@@ -255,7 +265,7 @@ export function ArchiveCreatorModal({
     }
     if (format === "rar" && !capabilities?.rar_available) {
       setError(
-        "Архиватор WinRAR (Rar.exe / WinRAR.exe) не обнаружен в системе. Выберите формат ZIP или установите WinRAR."
+        "Создание RAR ограничено. Выберите ZIP."
       );
       return;
     }
@@ -269,6 +279,7 @@ export function ArchiveCreatorModal({
         req: {
           format,
           sources: sources.map((s) => s.path),
+          source_proofs: sources.map(source => source.proof),
           destination_dir: destDir.trim(),
           archive_name: archiveName.trim(),
           compression_level: compression,
@@ -302,10 +313,11 @@ export function ArchiveCreatorModal({
       aria-labelledby={titleId}
       onCancel={(event) => {
         event.preventDefault();
-        if (!creating) onClose();
+        if (inspecting) void handleCancelArchive();
+        else if (!creating) onClose();
       }}
       onClick={(event) => {
-        if (!creating && event.target === event.currentTarget) onClose();
+        if (!creating && !inspecting && event.target === event.currentTarget) onClose();
       }}
       className="nexus-panel avs-archive fixed inset-0 m-auto w-[calc(100%_-_2rem)] max-w-3xl overflow-hidden p-0 text-[var(--nexus-text)] shadow-2xl backdrop:bg-black/70"
     >
@@ -319,7 +331,7 @@ export function ArchiveCreatorModal({
             <div>
               <h2 id={titleId} className="text-base font-semibold">Создать архив</h2>
               <p className="text-[11px] text-[#8292A3]">
-                Упаковка выбранных файлов и папок в ZIP или RAR без изменения исходников
+                Упаковка выбранных файлов и папок в классический ZIP
               </p>
             </div>
           </div>
@@ -359,7 +371,7 @@ export function ArchiveCreatorModal({
                   <span>Формат ZIP (.zip)</span>
                 </div>
                 <div className="mt-0.5 text-[11px] text-[#8292A3]">
-                  Встроенный потоковый архиватор Deflate / Store
+                  До 65 534 записей и менее 4 ГиБ · ZIP64 недоступен
                 </div>
               </div>
               <span className="rounded border border-[#00D5E8]/30 bg-[#00D5E8]/12 px-2 py-0.5 font-mono text-[10px] font-semibold text-[#00D5E8]">
@@ -369,7 +381,7 @@ export function ArchiveCreatorModal({
 
             <button
               type="button"
-              disabled={creating}
+              disabled={creating || !capabilities?.rar_available}
               aria-pressed={format === "rar"}
               onClick={() => {
                 setFormat("rar");
@@ -389,7 +401,7 @@ export function ArchiveCreatorModal({
                 <div className="mt-0.5 text-[11px] text-[#8292A3]">
                   {capabilities?.rar_available
                     ? "Системный WinRAR CLI обнаружен"
-                    : "Требуется установленный WinRAR"}
+                    : "Создание RAR временно недоступно"}
                 </div>
               </div>
               <span
@@ -399,7 +411,7 @@ export function ArchiveCreatorModal({
                     : "border-amber-500/35 bg-amber-500/12 text-amber-300"
                 }`}
               >
-                {!capabilities ? (capabilityError ? "НЕТ ДАННЫХ" : "ПРОВЕРКА…") : capabilities.rar_available ? "WINRAR" : "НЕ НАЙДЕН"}
+                {!capabilities ? (capabilityError ? "НЕТ ДАННЫХ" : "ПРОВЕРКА…") : capabilities.rar_available ? "WINRAR" : "ОГРАНИЧЕНО"}
               </span>
             </button>
           </div>
@@ -409,14 +421,17 @@ export function ArchiveCreatorModal({
             <div className="flex items-start gap-2.5 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
               <AlertTriangle size={15} className="mt-0.5 shrink-0 text-amber-400" />
               <div>
-                WinRAR (<span className="font-mono">Rar.exe</span> /{" "}
-                <span className="font-mono">WinRAR.exe</span>) не найден в системе.
-                Чтобы не создавать некорректный файл, создание <span className="font-mono">.rar</span> отключено
-                до установки WinRAR — выберите формат ZIP.
+                Внешний архиватор не подтверждает идентичность открываемых файлов. Выберите ZIP.
               </div>
             </div>
           )}
 
+          <p className="text-xs text-[#8292A3]">
+            Предварительный обход ограничен 8 секундами, 128 корнями, 30 000 объектами и глубиной 32. Для сохранения выберите свободное имя архива.
+          </p>
+          {sources.some(source => source.partial) && (
+            <p role="alert">Покрытие предварительного обхода неполное. Уменьшите выбор или повторите анализ доступных объектов.</p>
+          )}
           {zipLimitReason && (
             <div className="flex items-start gap-2.5 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200">
               <AlertTriangle size={15} className="mt-0.5 shrink-0 text-rose-400" />
@@ -653,13 +668,13 @@ export function ArchiveCreatorModal({
 
         {/* Подвал */}
         <div className="flex items-center justify-end gap-2.5 border-t border-[#202B38] bg-[#0B0E14] px-5 py-3">
-          {creating ? (
+          {creating || inspecting ? (
             <button
               type="button"
               onClick={() => void handleCancelArchive()}
               className="nexus-button nexus-button--danger"
             >
-              Отменить
+              {inspecting ? "Отменить обход" : "Отменить"}
             </button>
           ) : (
             <>
@@ -672,7 +687,7 @@ export function ArchiveCreatorModal({
               </button>
               <button
                 type="button"
-                disabled={sources.length === 0 || (format === "rar" && !capabilities?.rar_available) || zipLimitReason !== null}
+                disabled={sources.some(source => source.partial) || sources.length === 0 || (format === "rar" && !capabilities?.rar_available) || zipLimitReason !== null}
                 onClick={() => void handleCreateArchive()}
                 className="nexus-button nexus-button--primary"
               >

@@ -3,6 +3,47 @@ use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub(crate) fn unix_ms(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+#[derive(Default)]
+pub(crate) struct Coverage {
+    pub(crate) start_ms: u64,
+    pub(crate) end_ms: u64,
+    pub(crate) elapsed_ms: u64,
+    pub(crate) dirs: u64,
+    pub(crate) counts: [u64; ScanIssue::ALL.len()],
+    pub(crate) samples: Vec<(String, ScanIssue)>,
+}
+
+#[derive(Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ScanIssue {
+    Policy,
+    Reparse,
+    Cloud,
+    Access,
+    Read,
+    Metadata,
+    Budget,
+}
+
+impl ScanIssue {
+    pub(crate) const ALL: [Self; 7] = [
+        Self::Policy,
+        Self::Reparse,
+        Self::Cloud,
+        Self::Access,
+        Self::Read,
+        Self::Metadata,
+        Self::Budget,
+    ];
+}
 
 #[derive(Default)]
 pub(crate) struct ScannedFolder {
@@ -11,18 +52,53 @@ pub(crate) struct ScannedFolder {
     pub(crate) file_count: u64,
     pub(crate) folder_count: u64,
     pub(crate) readable: bool,
+    pub(crate) incomplete: bool,
+    pub(crate) excluded_children: bool,
+    pub(crate) empty_status: crate::storage_intelligence::insights::EmptyStatus,
+    pub(crate) modified_ms: Option<u64>,
     pub(crate) folders: Box<[ScannedFolder]>,
     pub(crate) files: Box<[ScannedFile]>,
 }
 
+#[derive(Default)]
 pub(crate) struct ScannedFile {
     pub(crate) name: Box<OsStr>,
     pub(crate) bytes: u64,
+    pub(crate) modified_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct IndexedStamp {
+    pub(crate) bytes: u64,
+    pub(crate) modified_ms: Option<u64>,
+}
+
+impl ScannedFile {
+    pub(crate) fn stamp(&self) -> IndexedStamp {
+        IndexedStamp {
+            bytes: self.bytes,
+            modified_ms: self.modified_ms,
+        }
+    }
 }
 
 pub(crate) struct StorageIndex {
     pub(crate) path: PathBuf,
     pub(crate) root: ScannedFolder,
+    pub(crate) is_partial: bool,
+    pub(crate) coverage: Coverage,
+    pub(crate) largest:
+        std::sync::Mutex<Option<crate::storage_intelligence::insights::RankedIndex>>,
+    pub(crate) page_revision: std::sync::atomic::AtomicU64,
+    pub(crate) empty_checks: std::sync::Mutex<
+        std::collections::HashMap<
+            String,
+            (
+                crate::storage_intelligence::insights::EmptyStatus,
+                Option<u64>,
+            ),
+        >,
+    >,
 }
 
 #[derive(Deserialize, Clone, Copy)]
@@ -82,7 +158,7 @@ impl EntryRef<'_> {
     }
 }
 
-fn child_id(id: &str, index: usize) -> String {
+pub(crate) fn child_id(id: &str, index: usize) -> String {
     if id.is_empty() {
         index.to_string()
     } else {
@@ -90,7 +166,98 @@ fn child_id(id: &str, index: usize) -> String {
     }
 }
 
+fn index_segment(segment: &str) -> Option<usize> {
+    if segment.is_empty()
+        || (segment.len() > 1 && segment.starts_with('0'))
+        || !segment.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    segment.parse().ok()
+}
+
 impl StorageIndex {
+    pub(crate) fn folder(&self, id: &str) -> Option<(PathBuf, &ScannedFolder)> {
+        let mut path = self.path.clone();
+        let mut folder = &self.root;
+        if id.len() > 16384 {
+            return None;
+        }
+        for part in id.split('.').filter(|_| !id.is_empty()) {
+            folder = folder.folders.get(index_segment(part)?)?;
+            path.push(folder.name.as_ref());
+        }
+        Some((path, folder))
+    }
+
+    pub(crate) fn has_folder(&self, id: &str) -> bool {
+        if id.is_empty() {
+            return true;
+        }
+        if id.len() > 16384 {
+            return false;
+        }
+        let mut folder = &self.root;
+        for part in id.split('.') {
+            let Some(next) = index_segment(part).and_then(|number| folder.folders.get(number))
+            else {
+                return false;
+            };
+            folder = next;
+        }
+        true
+    }
+    pub(crate) fn file_path(&self, id: &str) -> Option<(PathBuf, u64)> {
+        self.file_stamp(id).map(|(path, stamp)| (path, stamp.bytes))
+    }
+
+    pub(crate) fn file_stamp(&self, id: &str) -> Option<(PathBuf, IndexedStamp)> {
+        let (folder_id, file_id) = id.rsplit_once("/f")?;
+        let mut path = self.path.clone();
+        let mut folder = &self.root;
+        if !folder_id.is_empty() {
+            for segment in folder_id.split('.') {
+                folder = folder.folders.get(index_segment(segment)?)?;
+                path.push(folder.name.as_ref());
+            }
+        }
+        let file = folder.files.get(index_segment(file_id)?)?;
+        path.push(file.name.as_ref());
+        Some((path, file.stamp()))
+    }
+
+    pub(crate) fn visit_entries<E>(
+        &self,
+        mut visit: impl FnMut(&Path, &str, IndexedStamp) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut path = self.path.clone();
+        let mut id = String::new();
+        let mut folder = &self.root;
+        let mut stack = Vec::new();
+        loop {
+            for (i, file) in folder.files.iter().enumerate() {
+                path.push(file.name.as_ref());
+                visit(&path, &format!("{id}/f{i}"), file.stamp())?;
+                path.pop();
+            }
+            stack.push((folder.folders.iter().enumerate(), id.len()));
+            loop {
+                let Some((children, len)) = stack.last_mut() else {
+                    return Ok(());
+                };
+                id.truncate(*len);
+                if let Some((i, child)) = children.next() {
+                    id = child_id(&id, i);
+                    path.push(child.name.as_ref());
+                    folder = child;
+                    break;
+                }
+                stack.pop();
+                path.pop();
+            }
+        }
+    }
+
     pub(crate) fn locate_file(&self, path: &Path) -> Option<(String, String)> {
         let relative = path.strip_prefix(&self.path).ok()?;
         let mut components = relative.components();
@@ -247,12 +414,72 @@ mod tests {
         ScannedFile {
             name: Box::from(name.as_ref()),
             bytes,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn file_traversal_resolves_nested_and_sibling_ids_without_accepting_paths() {
+        fn folder(
+            name: &str,
+            files: Vec<ScannedFile>,
+            folders: Vec<ScannedFolder>,
+        ) -> ScannedFolder {
+            ScannedFolder {
+                name: Box::from(OsStr::new(name)),
+                files: files.into_boxed_slice(),
+                folders: folders.into_boxed_slice(),
+                readable: true,
+                ..Default::default()
+            }
+        }
+        let index = StorageIndex {
+            path: "root".into(),
+            root: folder(
+                "",
+                vec![file("top.txt", 8)],
+                vec![
+                    folder(
+                        "first",
+                        vec![file("файл.txt", 1)],
+                        vec![folder("nested", vec![file("leaf.txt", 4)], Vec::new())],
+                    ),
+                    folder("second", vec![file("sibling.txt", 9)], Vec::new()),
+                ],
+            ),
+            is_partial: false,
+            coverage: Coverage::default(),
+            largest: Default::default(),
+            page_revision: Default::default(),
+            empty_checks: Default::default(),
+        };
+        let mut seen = Vec::new();
+        index
+            .visit_entries(|path, id, indexed| {
+                let bytes = indexed.bytes;
+                assert_eq!(index.file_path(id), Some((path.to_path_buf(), bytes)));
+                assert_eq!(
+                    index.locate_file(path).map(|(_, id)| id).as_deref(),
+                    Some(id)
+                );
+                seen.push(id.to_owned());
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert_eq!(seen, ["/f0", "0/f0", "0.0/f0", "1/f0"]);
+        for bad in ["../first", "00/f0", "0/f+0", "0/f00", "0../f0", "/f2"] {
+            assert!(index.file_path(bad).is_none());
         }
     }
 
     #[test]
     fn pages_sort_the_full_snapshot_with_stable_ids_and_valid_paths() {
         let index = StorageIndex {
+            is_partial: false,
+            coverage: Coverage::default(),
+            largest: Default::default(),
+            page_revision: Default::default(),
+            empty_checks: Default::default(),
             path: PathBuf::from("root"),
             root: ScannedFolder {
                 readable: true,
@@ -270,6 +497,7 @@ mod tests {
                         }]),
                         folder_count: 1,
                         files: Box::new([file("файл.dat", 99)]),
+                        ..Default::default()
                     },
                     ScannedFolder {
                         name: Box::from(OsStr::new("denied")),

@@ -1,8 +1,15 @@
 import { useState, useMemo, useCallback, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { StartupItem } from "../lib/studio";
+import { message } from "../lib/auroraCore";
 
 export type StartupFilterType = "all" | "on" | "off";
+
+type ToggleResult = {
+  status: "applied" | "unchanged" | "partial" | "failed" | "unconfirmed";
+  item: StartupItem | null;
+  detail: string | null;
+};
 
 export function useStartupManager() {
   const [startupItems, setStartupItems] = useState<StartupItem[]>([]);
@@ -11,6 +18,8 @@ export function useStartupManager() {
   const [startupLoading, setStartupLoading] = useState<boolean>(false);
   const [startupPendingId, setStartupPendingId] = useState<string | null>(null);
   const [startupError, setStartupError] = useState<string | null>(null);
+  const [startupNotice, setStartupNotice] = useState<string | null>(null);
+  const [startupRevision, setStartupRevision] = useState(0);
   const busy = useRef(false);
 
   const fetchStartupItems = useCallback(async () => {
@@ -18,9 +27,11 @@ export function useStartupManager() {
     busy.current = true;
     setStartupLoading(true);
     setStartupError(null);
+    setStartupNotice(null);
     try {
       const items = await invoke<StartupItem[]>("get_startup_items");
       setStartupItems(items);
+      setStartupRevision(revision => revision + 1);
     } catch (err) {
       console.error("Ошибка чтения автозагрузки:", err);
       setStartupError(String(err));
@@ -45,18 +56,29 @@ export function useStartupManager() {
     setStartupPendingId(item.id);
     const nextEnabled = !item.enabled;
     setStartupError(null);
+    setStartupNotice(null);
 
     try {
-      await invoke("toggle_startup_item", {
-        id: item.id,
-        enable: nextEnabled,
-      });
-      setStartupItems((prev) =>
-        prev.map((entry) => (entry.id === item.id ? { ...entry, enabled: nextEnabled } : entry))
-      );
-    } catch (err) {
-      console.error("Ошибка переключения автозагрузки:", err);
-      setStartupError(String(err));
+      const reply = await invoke<ToggleResult>("toggle_startup_item", { id: item.id, enable: nextEnabled });
+      setStartupItems(previous => previous.map(entry => entry.id === item.id ? reply.item ?? entry : entry));
+      if (reply.status === "unchanged") setStartupNotice(reply.detail);
+      if (reply.status !== "applied" && reply.status !== "unchanged") {
+        const status = {
+          partial: "Изменение выполнено частично. Список показывает последнее подтверждённое состояние.",
+          failed: "Изменение не подтверждено. Состояние записи перечитано.",
+          unconfirmed: "Новое состояние не удалось подтвердить. Обновите список.",
+        }[reply.status];
+        setStartupError([status, reply.detail].filter(Boolean).join(" "));
+      }
+    } catch (error) {
+      setStartupError(message(error));
+      // A rejected command can mean the displayed identity is stale.
+      try {
+        setStartupItems(await invoke<StartupItem[]>("get_startup_items"));
+        setStartupRevision(revision => revision + 1);
+      } catch (refreshError) {
+        setStartupError(message(error) + " Обновить список не удалось. " + message(refreshError));
+      }
     } finally {
       busy.current = false;
       setStartupPendingId(null);
@@ -68,6 +90,7 @@ export function useStartupManager() {
     busy.current = true;
     setStartupPendingId(item.id);
     setStartupError(null);
+    setStartupNotice(null);
     try {
       await invoke("remove_startup_entry", {
         entryId: item.id,
@@ -134,9 +157,11 @@ export function useStartupManager() {
     startupFilter,
     setStartupFilter,
     startupLoading,
+    startupRevision,
     startupPendingId,
     setStartupLoading,
     startupError,
+    startupNotice,
     setStartupError,
     fetchStartupItems,
     handleToggleStartupItem,

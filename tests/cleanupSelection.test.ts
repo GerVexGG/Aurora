@@ -17,9 +17,17 @@ test("cleanup recommendations exclude review-only, empty, and out-of-scope categ
     category("zero_byte_files", false, 0),
   ];
 
-  assert.deepEqual(recommendedCleanupIds(categories, false), ["user_temp", "zero_byte_files"]);
-  assert.deepEqual(recommendedCleanupIds(categories, true), ["user_temp", "system_temp", "zero_byte_files"]);
+  assert.deepEqual(recommendedCleanupIds(categories, false), ["zero_byte_files"]);
+  assert.deepEqual(recommendedCleanupIds(categories, true), ["zero_byte_files"]);
   assert.ok(requiresCleanupReview("shader_cache"));
   assert.ok(canSelectCleanup(categories[2], false));
   assert.equal(canSelectCleanup(categories[5], false), false);
+});
+
+test("cleanup requires confirmed eligible objects and an executable category", () => {
+  const data = category("installer_logs");
+  assert.equal(canSelectCleanup({ ...data, mode: "preview", eligible_count: 1 }, true), false);
+  assert.equal(canSelectCleanup({ ...data, mode: "windows", eligible_count: 1 }, true), false);
+  assert.equal(canSelectCleanup({ ...data, mode: "delete", eligible_count: 0 }, false), false);
+  assert.equal(canSelectCleanup({ ...data, mode: "delete", eligible_count: 1, size_bytes: 0 }, false), true);
 });

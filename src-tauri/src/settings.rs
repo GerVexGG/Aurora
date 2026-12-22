@@ -188,6 +188,63 @@ pub fn save_settings(settings: NexusSettings) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn core_polling_rate() -> Result<u64, ()> {
+    let (current, error) = read_settings_once();
+    if error.is_some() {
+        Err(())
+    } else {
+        Ok(current.polling_rate_ms)
+    }
+}
+
+pub(crate) fn core_replace_polling_rate(
+    expected: u64,
+    next: u64,
+    prepare: impl FnOnce() -> Result<(), crate::aurora_core::contracts::Error>,
+) -> Result<(), crate::aurora_core::contracts::Error> {
+    use crate::aurora_core::contracts::{Category, Error};
+    if ![1000, 2000, 5000].contains(&next) {
+        return Err(Error::invalid("settings", "Интервал опроса недопустим."));
+    }
+    let unavailable = || {
+        Error::new(
+            "settings_unreadable",
+            Category::DependencyUnavailable,
+            "settings",
+            "Настройки недоступны.",
+        )
+    };
+    let mut guard = SETTINGS.write().map_err(|_| unavailable())?;
+    if guard.load_error.is_some() {
+        return Err(unavailable());
+    }
+    let (disk, err) = read_settings_once();
+    if err.is_some() {
+        return Err(unavailable());
+    }
+    if disk.polling_rate_ms != expected || guard.settings.polling_rate_ms != expected {
+        return Err(Error::new(
+            "settings_changed",
+            Category::Conflict,
+            "settings",
+            "Интервал уже изменён. Откройте настройки заново.",
+        ));
+    }
+    prepare()?;
+    let mut updated = disk;
+    updated.polling_rate_ms = next;
+    write_json("settings.json", &updated).map_err(|_| {
+        Error::new(
+            "settings_write_failed",
+            Category::InternalError,
+            "settings",
+            "Не удалось записать настройки.",
+        )
+    })?;
+    guard.settings = updated;
+    Ok(())
+}
+
 #[cfg(target_os = "windows")]
 fn autostart_command() -> Result<String, String> {
     let exe = std::env::current_exe()

@@ -46,6 +46,7 @@ export function usePowerTimer() {
   });
   const [powerError, setPowerError] = useState<string | null>(null);
   const [isPowerPending, setIsPowerPending] = useState(false);
+  const deadline = useRef<number | null>(null);
   const actionPending = useRef(false);
   const syncSeqRef = useRef<number>(0);
 
@@ -64,7 +65,8 @@ export function usePowerTimer() {
   }, []);
 
   const applyBackendState = useCallback((backend: BackendPowerTimerState | null) => {
-    if (backend && backend.remaining_seconds > 0) {
+    if (backend) {
+      deadline.current = performance.now() + backend.remaining_seconds * 1000;
       const next = toStoredTimerState(backend);
       setTimerState(next);
       setRemainingSeconds(backend.remaining_seconds);
@@ -77,6 +79,7 @@ export function usePowerTimer() {
       }
       return;
     }
+    deadline.current = null;
     setTimerState(null);
     setRemainingSeconds(0);
     try {
@@ -96,7 +99,7 @@ export function usePowerTimer() {
       return backend;
     } catch (err) {
       if (syncSeqRef.current === seq) {
-        console.error("Ошибка синхронизации таймера питания с Backend:", err);
+        setPowerError("Не удалось проверить состояние таймера: " + String(err));
       }
       return null;
     }
@@ -131,7 +134,7 @@ export function usePowerTimer() {
     }
 
     const updateRemaining = () => {
-      const diff = Math.ceil((timerState.endTime - Date.now()) / 1000);
+      const diff = Math.ceil(((deadline.current ?? performance.now()) - performance.now()) / 1000);
       if (diff <= 0) {
         setRemainingSeconds(0);
         void syncTimerFromBackend();
@@ -140,7 +143,6 @@ export function usePowerTimer() {
       }
     };
 
-    updateRemaining();
     const interval = window.setInterval(updateRemaining, 1000);
     return () => window.clearInterval(interval);
   }, [timerState, syncTimerFromBackend]);
@@ -187,8 +189,9 @@ export function usePowerTimer() {
       return false;
     } finally {
       finishAction();
+      void syncTimerFromBackend();
     }
-  }, [applyBackendState, beginAction, finishAction]);
+  }, [applyBackendState, beginAction, finishAction, syncTimerFromBackend]);
 
   const handleImmediateAction = useCallback(
     async (action: PowerImmediateAction) => {

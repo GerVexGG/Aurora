@@ -1,23 +1,22 @@
+use crate::aurora_core::{
+    self, CoreState,
+    contracts::{
+        Category as CoreCategory, Error as CoreError, Kind as CoreKind, Outcome as CoreOutcome,
+    },
+    operations::{Done as CoreDone, Failure as CoreFailure, Ticket as CoreTicket},
+};
 use crc32fast::Hasher;
 use flate2::Compression;
 use flate2::write::DeflateEncoder;
-use jwalk::WalkDir;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::Manager;
-
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
-
-#[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ArchiveSourceItem {
@@ -27,6 +26,8 @@ pub struct ArchiveSourceItem {
     pub size_bytes: u64,
     pub file_count: usize,
     pub parent_dir: String,
+    pub partial: bool,
+    pub proof: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -41,6 +42,8 @@ pub struct ArchiverCapabilities {
 pub struct ArchiveCreateRequest {
     pub format: String,
     pub sources: Vec<String>,
+    #[serde(default)]
+    pub source_proofs: Vec<String>,
     pub destination_dir: String,
     pub archive_name: String,
     pub compression_level: String,
@@ -82,21 +85,41 @@ pub struct ArchiveCreateResult {
     pub elapsed_ms: u64,
 }
 
-pub const MAX_ZIP_ENTRIES: usize = u16::MAX as usize;
-pub const MAX_ZIP_SINGLE_FILE_BYTES: u64 = u32::MAX as u64;
-pub const MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES: u64 = u32::MAX as u64;
-const RAR_EXECUTION_TIMEOUT: Duration = Duration::from_secs(1800);
+pub const MAX_ZIP_ENTRIES: usize = u16::MAX as usize - 1;
+pub const MAX_ZIP_SINGLE_FILE_BYTES: u64 = u32::MAX as u64 - 1;
+pub const MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES: u64 = u32::MAX as u64 - 1;
+const MAX_SOURCE_ROOTS: usize = 128;
+const MAX_WALK_ITEMS: usize = 30_000;
+const MAX_WALK_DEPTH: usize = 32;
+const MAX_PLAN_MEMORY: usize = 24 * 1024 * 1024;
+const RAR_RESTRICTED: &str = "Создание RAR временно недоступно: внешний архиватор не подтверждает идентичность открываемых файлов. Выберите ZIP.";
 
 static ARCHIVE_PROGRESS: LazyLock<Mutex<ArchiveProgressState>> =
     LazyLock::new(|| Mutex::new(ArchiveProgressState::default()));
 static ACTIVE_OPERATION_TOKEN: LazyLock<Mutex<Option<Arc<AtomicBool>>>> =
     LazyLock::new(|| Mutex::new(None));
-static ACTIVE_RAR_CHILD: LazyLock<Mutex<Option<Arc<Mutex<Child>>>>> =
-    LazyLock::new(|| Mutex::new(None));
-
+static ACTIVE_CORE_TICKET: LazyLock<Mutex<Option<CoreTicket>>> = LazyLock::new(|| Mutex::new(None));
 fn set_progress(update: impl FnOnce(&mut ArchiveProgressState)) {
-    if let Ok(mut guard) = ARCHIVE_PROGRESS.lock() {
+    let progress = if let Ok(mut guard) = ARCHIVE_PROGRESS.lock() {
         update(&mut guard);
+        guard.running.then(|| {
+            let stage = match guard.phase.as_str() {
+                "scanning" => "Анализ исходных файлов",
+                "compressing" => "Сжатие файлов",
+                _ => "Подготовка",
+            };
+            let percent = (guard.phase == "compressing" && guard.total_bytes > 0)
+                .then(|| guard.percent.clamp(0.0, 100.0) as u8);
+            (stage, percent)
+        })
+    } else {
+        None
+    };
+    if let Some((stage, percent)) = progress {
+        let ticket = ACTIVE_CORE_TICKET.lock().ok().and_then(|slot| slot.clone());
+        if let Some(ticket) = ticket {
+            ticket.progress(stage, percent);
+        }
     }
 }
 
@@ -105,14 +128,21 @@ struct ArchiveOperationGuard {
 }
 
 impl ArchiveOperationGuard {
-    fn try_acquire() -> Result<Self, String> {
+    fn try_acquire(ticket: Option<CoreTicket>) -> Result<Self, String> {
         let mut guard = ACTIVE_OPERATION_TOKEN
             .lock()
             .map_err(|_| "Состояние архиватора заблокировано".to_string())?;
         if guard.is_some() {
             return Err("Дождитесь завершения или отмены текущей операции архивации".to_string());
         }
-        let token = Arc::new(AtomicBool::new(false));
+        let token = ticket
+            .as_ref()
+            .map(CoreTicket::token)
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        let mut slot = ACTIVE_CORE_TICKET
+            .lock()
+            .map_err(|_| "Состояние архиватора заблокировано")?;
+        *slot = ticket;
         *guard = Some(Arc::clone(&token));
         Ok(Self { token })
     }
@@ -130,57 +160,23 @@ impl Drop for ArchiveOperationGuard {
                 .is_some_and(|active| Arc::ptr_eq(active, &self.token))
             {
                 *guard = None;
+                if let Ok(mut slot) = ACTIVE_CORE_TICKET.lock() {
+                    *slot = None;
+                }
             }
         }
-    }
-}
-
-struct TempFileCleanupGuard {
-    path: Option<PathBuf>,
-}
-
-impl TempFileCleanupGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
-    }
-
-    fn disarm(&mut self) {
-        self.path = None;
-    }
-}
-
-impl Drop for TempFileCleanupGuard {
-    fn drop(&mut self) {
-        if let Some(ref p) = self.path {
-            let _ = fs::remove_file(p);
-        }
-    }
-}
-
-fn terminate_rar_child_tree(child_arc: &Arc<Mutex<Child>>) {
-    if let Ok(mut child) = child_arc.lock() {
-        let pid = child.id();
-        #[cfg(target_os = "windows")]
-        if pid > 0 {
-            let mut tk = Command::new("taskkill");
-            tk.args(["/F", "/T", "/PID", &pid.to_string()]);
-            tk.creation_flags(CREATE_NO_WINDOW);
-            let _ = tk.output();
-        }
-        let _ = child.kill();
-        let _ = child.wait();
     }
 }
 
 pub fn cancel_active_archive() {
     if let Ok(guard) = ACTIVE_OPERATION_TOKEN.lock() {
         if let Some(ref token) = *guard {
-            token.store(true, Ordering::SeqCst);
-        }
-    }
-    if let Ok(mut slot) = ACTIVE_RAR_CHILD.lock() {
-        if let Some(child_arc) = slot.take() {
-            terminate_rar_child_tree(&child_arc);
+            let ticket = ACTIVE_CORE_TICKET.lock().ok().and_then(|slot| slot.clone());
+            if let Some(ticket) = ticket {
+                let _ = ticket.request_cancel();
+            } else {
+                token.store(true, Ordering::SeqCst);
+            }
         }
     }
 }
@@ -204,101 +200,170 @@ fn default_output_dir() -> String {
         .unwrap_or_else(|_| "C:\\".to_string())
 }
 
-fn find_rar_executable_from_candidates(candidates: &[PathBuf]) -> Option<PathBuf> {
-    for cand in candidates {
-        if cand.is_file() {
-            return Some(cand.clone());
-        }
-    }
-    None
+struct WalkBudget<'a> {
+    cancel: &'a AtomicBool,
+    deadline: Instant,
+    items: usize,
+    memory: usize,
 }
 
-pub fn find_rar_executable() -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            candidates.push(dir.join("Rar.exe"));
-            candidates.push(dir.join("WinRAR.exe"));
+impl<'a> WalkBudget<'a> {
+    fn new(cancel: &'a AtomicBool) -> Self {
+        Self {
+            cancel,
+            deadline: Instant::now() + Duration::from_secs(8),
+            items: 0,
+            memory: 0,
         }
     }
 
-    #[cfg(target_os = "windows")]
-    {
-        use winreg::RegKey;
-        use winreg::enums::*;
-
-        let roots = [
-            RegKey::predef(HKEY_LOCAL_MACHINE),
-            RegKey::predef(HKEY_CURRENT_USER),
-        ];
-        for root in roots {
-            if let Ok(key) =
-                root.open_subkey(r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\WinRAR.exe")
-            {
-                if let Ok(path_str) = key.get_value::<String, _>("") {
-                    let trimmed = path_str.trim().trim_matches('"');
-                    if !trimmed.is_empty() {
-                        let winrar_exe = PathBuf::from(trimmed);
-                        if let Some(parent) = winrar_exe.parent() {
-                            candidates.push(parent.join("Rar.exe"));
-                        }
-                        candidates.push(winrar_exe);
-                    }
-                }
-            }
-        }
-
-        for env_key in ["ProgramFiles", "ProgramFiles(x86)", "LocalAppData"] {
-            if let Ok(base) = std::env::var(env_key) {
-                let winrar_dir = PathBuf::from(base).join("WinRAR");
-                candidates.push(winrar_dir.join("Rar.exe"));
-                candidates.push(winrar_dir.join("WinRAR.exe"));
-            }
-        }
+    fn take(&mut self, path: &Path, depth: usize) -> bool {
+        self.items += 1;
+        self.memory = self
+            .memory
+            .saturating_add(path.as_os_str().len().saturating_mul(4) + 256);
+        !self.cancel.load(Ordering::Acquire)
+            && Instant::now() < self.deadline
+            && self.items <= MAX_WALK_ITEMS
+            && self.memory <= MAX_PLAN_MEMORY
+            && depth <= MAX_WALK_DEPTH
     }
-
-    find_rar_executable_from_candidates(&candidates)
 }
 
-fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
-    cancel.is_some_and(|flag| flag.load(Ordering::SeqCst))
+#[cfg(windows)]
+#[derive(Clone, serde::Serialize)]
+enum SourceIdentity {
+    Directory(Vec<crate::cleanup_fs::plan::Identity>),
+    File(
+        Vec<crate::cleanup_fs::plan::Identity>,
+        crate::cleanup_fs::plan::Stamp,
+    ),
+}
+#[cfg(not(windows))]
+#[derive(Clone, serde::Serialize)]
+struct SourceIdentity;
+
+#[cfg(windows)]
+fn verify_source(
+    path: &Path,
+    directory: bool,
+) -> std::io::Result<(SourceIdentity, Vec<File>, Option<File>)> {
+    use crate::cleanup_fs::{self, plan};
+    let chain = cleanup_fs::pin_directories(
+        if directory {
+            path
+        } else {
+            path.parent().ok_or(std::io::ErrorKind::InvalidInput)?
+        },
+        true,
+    )?;
+    let identities = plan::chain_ids(&chain)?;
+    if directory {
+        return Ok((SourceIdentity::Directory(identities), chain, None));
+    }
+    let file = cleanup_fs::open_indexed_storage_file(path)?;
+    let stamp = plan::stamp(&file, &file.metadata()?)?;
+    Ok((SourceIdentity::File(identities, stamp), chain, Some(file)))
 }
 
-fn compute_path_stats(path: &Path, cancel: Option<&AtomicBool>) -> Result<(u64, usize), String> {
-    if is_cancelled(cancel) {
-        return Err("Операция архивации отменена пользователем".to_string());
+#[cfg(not(windows))]
+fn verify_source(_: &Path, _: bool) -> std::io::Result<(SourceIdentity, Vec<File>, Option<File>)> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(windows)]
+fn same_source(a: &SourceIdentity, b: &SourceIdentity) -> bool {
+    match (a, b) {
+        (SourceIdentity::Directory(a), SourceIdentity::Directory(b)) => a == b,
+        (SourceIdentity::File(a, x), SourceIdentity::File(b, y)) => a == b && x == y,
+        _ => false,
     }
-    if !path.exists() {
-        return Err(format!("Путь не найден: {}", path.display()));
+}
+
+#[cfg(not(windows))]
+fn same_source(_: &SourceIdentity, _: &SourceIdentity) -> bool {
+    false
+}
+
+fn selection_proof(identity: &SourceIdentity) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let data = serde_json::to_vec(identity).map_err(|error| error.to_string())?;
+    Ok(format!("{:x}", Sha256::digest(data)))
+}
+
+#[cfg(windows)]
+fn source_metadata(path: &Path) -> std::io::Result<std::fs::Metadata> {
+    use crate::cleanup_fs;
+    if path.parent().is_none() {
+        let pins = cleanup_fs::pin_directories(path, true)?;
+        return pins
+            .last()
+            .ok_or(std::io::ErrorKind::InvalidInput)?
+            .metadata();
     }
-    if path.is_file() {
-        let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        return Ok((size, 1));
+    cleanup_fs::open_storage_metadata(path, false)?.metadata()
+}
+
+#[cfg(not(windows))]
+fn source_metadata(_: &Path) -> std::io::Result<std::fs::Metadata> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+fn walk_source(
+    path: &Path,
+    depth: usize,
+    budget: &mut WalkBudget<'_>,
+    visit: &mut impl FnMut(&Path, SourceIdentity, &std::fs::Metadata) -> Result<(), String>,
+) -> Result<bool, String> {
+    if !budget.take(path, depth) {
+        return Ok(false);
     }
-    let mut total_size = 0u64;
-    let mut file_count = 0usize;
-    for entry in WalkDir::new(path).into_iter().flatten() {
-        if is_cancelled(cancel) {
-            return Err("Операция архивации отменена пользователем".to_string());
+    let meta = source_metadata(path)
+        .map_err(|e| format!("Исходный объект не найден или недоступен: {e}"))?;
+    if crate::metadata_is_reparse(&meta) || !(meta.is_dir() || meta.is_file()) {
+        return Ok(false);
+    }
+    let (identity, _pins, file) = match verify_source(path, meta.is_dir()) {
+        Ok(entry) => entry,
+        Err(_) => return Ok(false),
+    };
+    let actual = file
+        .as_ref()
+        .or_else(|| _pins.last())
+        .ok_or("Не подтверждён исходный объект")?
+        .metadata()
+        .map_err(|e| e.to_string())?;
+    visit(path, identity, &actual)?;
+    if !actual.is_dir() {
+        return Ok(true);
+    }
+    let mut complete = true;
+    let Ok(items) = fs::read_dir(path) else {
+        return Ok(false);
+    };
+    for entry in items {
+        if Instant::now() >= budget.deadline
+            || budget.items >= MAX_WALK_ITEMS
+            || budget.memory > MAX_PLAN_MEMORY
+            || budget.cancel.load(Ordering::Acquire)
+        {
+            return Ok(false);
         }
-        if entry.file_type().is_file() {
-            file_count += 1;
-            if let Ok(meta) = entry.metadata() {
-                total_size = total_size.saturating_add(meta.len());
-            }
-        }
+        let Ok(entry) = entry else {
+            complete = false;
+            continue;
+        };
+        complete &= walk_source(&entry.path(), depth + 1, budget, visit)?;
     }
-    Ok((total_size, file_count))
+    Ok(complete)
 }
 
 #[tauri::command]
 pub fn archive_get_capabilities() -> ArchiverCapabilities {
-    let rar = find_rar_executable();
     ArchiverCapabilities {
         zip_available: true,
-        rar_available: rar.is_some(),
-        rar_path: rar.map(|p| p.to_string_lossy().to_string()),
+        rar_available: false,
+        rar_path: None,
         default_output_dir: default_output_dir(),
     }
 }
@@ -312,8 +377,26 @@ pub fn archive_get_progress() -> ArchiveProgressState {
 }
 
 #[tauri::command]
-pub fn archive_cancel() -> Result<(), String> {
-    cancel_active_archive();
+pub(crate) fn archive_cancel(
+    app: tauri::AppHandle,
+    core: tauri::State<'_, CoreState>,
+) -> Result<(), String> {
+    use tauri::Emitter;
+    if !core
+        .0
+        .cancel_kind(CoreKind::ZipCreate, &|| {
+            let _ = app.emit("aurora-core:changed", ());
+        })
+        .map_err(|error| error.message)?
+    {
+        cancel_active_archive();
+    }
+    let _ = core
+        .0
+        .cancel_kind(CoreKind::RarCreate, &|| {
+            let _ = app.emit("aurora-core:changed", ());
+        })
+        .map_err(|error| error.message)?;
     set_progress(|p| {
         if p.running {
             p.phase = "cancelling".to_string();
@@ -325,42 +408,54 @@ pub fn archive_cancel() -> Result<(), String> {
 
 #[tauri::command]
 pub async fn archive_inspect_paths(paths: Vec<String>) -> Result<Vec<ArchiveSourceItem>, String> {
+    if paths.len() > MAX_SOURCE_ROOTS {
+        return Err("Слишком много исходных объектов".into());
+    }
     tauri::async_runtime::spawn_blocking(move || {
+        let guard = ArchiveOperationGuard::try_acquire(None)?;
+        let mut budget = WalkBudget::new(&guard.token);
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for raw in paths {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
+            if budget.cancel.load(Ordering::Acquire) {
+                return Err("Предварительный обход отменён".into());
+            }
+            let p = PathBuf::from(raw.trim());
+            if !seen.insert(p.to_string_lossy().to_lowercase()) {
                 continue;
             }
-            let p = PathBuf::from(trimmed);
-            if !p.exists() {
-                return Err(format!("Выбранный объект не существует: {trimmed}"));
-            }
-            let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
-            let key = canon.to_string_lossy().to_lowercase();
-            if !seen.insert(key) {
-                continue;
-            }
-            let is_dir = p.is_dir();
-            let (size_bytes, file_count) = compute_path_stats(&p, None)?;
-            let name = p
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| trimmed.to_string());
-            let parent_dir = p
-                .parent()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_default();
+            let mut size_bytes = 0u64;
+            let mut file_count = 0usize;
+            let mut is_dir = false;
+            let mut proof = None;
+            let complete = walk_source(&p, 0, &mut budget, &mut |path, identity, meta| {
+                if path == p {
+                    is_dir = meta.is_dir();
+                    proof = Some(selection_proof(&identity)?);
+                }
+                if meta.is_file() {
+                    size_bytes = size_bytes.saturating_add(meta.len());
+                    file_count += 1;
+                }
+                Ok(())
+            })?;
             out.push(ArchiveSourceItem {
-                path: p.to_string_lossy().to_string(),
-                name,
+                name: p
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                parent_dir: p.parent().unwrap_or(&p).to_string_lossy().into_owned(),
+                path: p.to_string_lossy().into_owned(),
                 is_dir,
                 size_bytes,
                 file_count,
-                parent_dir,
+                partial: !complete,
+                proof,
             });
+        }
+        if budget.cancel.load(Ordering::Acquire) {
+            return Err("Предварительный обход отменён".into());
         }
         Ok(out)
     })
@@ -455,10 +550,10 @@ mod win_dialogs {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    pub fn pick_files(owner_hwnd: isize) -> Vec<String> {
+    pub fn pick_files(owner_hwnd: isize, title: &str) -> Vec<String> {
         let mut buf = vec![0u16; 65536];
         let filter: Vec<u16> = "Все файлы (*.*)\0*.*\0\0".encode_utf16().collect();
-        let title = to_wide_z("Выберите файлы для архива");
+        let title = to_wide_z(title);
 
         let mut ofn = OPENFILENAMEW {
             lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
@@ -569,16 +664,23 @@ mod win_dialogs {
 
 #[tauri::command]
 pub async fn archive_pick_files(app: tauri::AppHandle) -> Result<Vec<String>, String> {
+    pick_files_with_title(app, "Выберите файлы для архива").await
+}
+
+pub(crate) async fn pick_files_with_title(
+    app: tauri::AppHandle,
+    title: &'static str,
+) -> Result<Vec<String>, String> {
     #[cfg(target_os = "windows")]
     {
         let hwnd = main_window_hwnd_isize(&app);
-        return tauri::async_runtime::spawn_blocking(move || win_dialogs::pick_files(hwnd))
+        return tauri::async_runtime::spawn_blocking(move || win_dialogs::pick_files(hwnd, title))
             .await
             .map_err(|e| format!("Ошибка диалога выбора файлов: {e}"));
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = app;
+        let _ = (app, title);
         Err("Диалог выбора файлов поддерживается только в Windows".to_string())
     }
 }
@@ -663,6 +765,7 @@ fn system_time_to_dos_datetime(time: Option<SystemTime>) -> (u16, u16) {
 #[derive(Clone)]
 struct ZipPlanEntry {
     disk_path: PathBuf,
+    identity: SourceIdentity,
     archive_name: String,
     is_dir: bool,
     dos_time: u16,
@@ -717,18 +820,18 @@ fn validate_zip_entry_budget(
 ) -> Result<(), String> {
     if file_size > max_single_file_bytes {
         return Err(format!(
-            "Файл «{entry_name}» превышает лимит стандартного 32-битного ZIP (4 ГБ). Используйте формат RAR."
+            "Файл «{entry_name}» превышает лимит стандартного 32-битного ZIP (4 ГБ). Разделите архив. ZIP64 пока недоступен."
         ));
     }
     if total_uncompressed > max_total_bytes {
         return Err(
-            "Суммарный размер выбранных файлов превышает лимит стандартного 32-битного ZIP (4 ГБ). Используйте формат RAR или разделите архив."
+            "Суммарный размер выбранных файлов превышает лимит стандартного 32-битного ZIP (4 ГБ). Разделите архив. ZIP64 пока недоступен."
                 .to_string(),
         );
     }
     if entry_count > max_entries {
         return Err(format!(
-            "Слишком много объектов для стандартного ZIP (макс. {max_entries} записей). Используйте формат RAR."
+            "Слишком много объектов для стандартного ZIP (макс. {max_entries} записей). Разделите архив. ZIP64 пока недоступен."
         ));
     }
     Ok(())
@@ -742,164 +845,76 @@ fn collect_zip_entries_with_limits(
     max_single_file_bytes: u64,
     max_total_bytes: u64,
 ) -> Result<(Vec<ZipPlanEntry>, u64, usize), String> {
-    let mut used_roots = HashSet::new();
+    let mut used = HashSet::new();
     let mut entries = Vec::new();
     let mut total_bytes = 0u64;
     let mut total_files = 0usize;
-    let output_canon = output_path.and_then(|p| fs::canonicalize(p).ok());
-
-    for src in sources {
-        if cancel.load(Ordering::SeqCst) {
-            return Err("Создание архива отменено пользователем".to_string());
-        }
-        if !src.exists() {
-            return Err(format!("Исходный путь не найден: {}", src.display()));
-        }
-        let raw_name = src
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "root".to_string());
-        let root_name = allocate_unique_root_name(&raw_name, &mut used_roots);
-
-        if src.is_file() {
-            let meta =
-                fs::metadata(src).map_err(|e| format!("Ошибка чтения {}: {e}", src.display()))?;
-            let (dos_time, dos_date) = system_time_to_dos_datetime(meta.modified().ok());
-            let sz = meta.len();
-            total_bytes = total_bytes
-                .checked_add(sz)
-                .ok_or_else(|| "Превышен допустимый объём архива ZIP".to_string())?;
-            total_files += 1;
+    let mut budget = WalkBudget::new(cancel);
+    if sources.len() > MAX_SOURCE_ROOTS {
+        return Err("Слишком много исходных объектов".into());
+    }
+    for root in sources {
+        let name = allocate_unique_root_name(
+            &root.file_name().unwrap_or_default().to_string_lossy(),
+            &mut used,
+        );
+        let complete = walk_source(root, 0, &mut budget, &mut |path, identity, meta| {
+            if output_path
+                .is_some_and(|output| path.as_os_str().eq_ignore_ascii_case(output.as_os_str()))
+            {
+                return Err("Назначение совпадает с исходным объектом".into());
+            }
+            let relative = path.strip_prefix(root).map_err(|e| e.to_string())?;
+            let mut archive_name = name.clone();
+            for component in relative.components() {
+                archive_name.push('/');
+                archive_name.push_str(&component.as_os_str().to_string_lossy());
+            }
+            if meta.is_dir() {
+                archive_name.push('/');
+            }
+            let bytes = if meta.is_file() { meta.len() } else { 0 };
+            total_bytes = total_bytes.checked_add(bytes).ok_or("Превышен объём ZIP")?;
             validate_zip_entry_budget(
                 entries.len() + 1,
-                sz,
+                bytes,
                 total_bytes,
-                &root_name,
+                &archive_name,
                 max_entries,
                 max_single_file_bytes,
                 max_total_bytes,
             )?;
+            total_files += usize::from(meta.is_file());
+            let (dos_time, dos_date) = system_time_to_dos_datetime(meta.modified().ok());
             entries.push(ZipPlanEntry {
-                disk_path: src.clone(),
-                archive_name: root_name,
-                is_dir: false,
+                disk_path: path.to_path_buf(),
+                identity,
+                archive_name,
+                is_dir: meta.is_dir(),
                 dos_time,
                 dos_date,
             });
-            continue;
-        }
-
-        let dir_meta = fs::metadata(src).ok();
-        let (dir_t, dir_d) = system_time_to_dos_datetime(dir_meta.and_then(|m| m.modified().ok()));
-        validate_zip_entry_budget(
-            entries.len() + 1,
-            0,
-            total_bytes,
-            &root_name,
-            max_entries,
-            max_single_file_bytes,
-            max_total_bytes,
-        )?;
-        entries.push(ZipPlanEntry {
-            disk_path: src.clone(),
-            archive_name: format!("{root_name}/"),
-            is_dir: true,
-            dos_time: dir_t,
-            dos_date: dir_d,
-        });
-
-        for walk_res in WalkDir::new(src).sort(true) {
-            if cancel.load(Ordering::SeqCst) {
-                return Err("Создание архива отменено пользователем".to_string());
+            Ok(())
+        })?;
+        if !complete {
+            return Err(if cancel.load(Ordering::Acquire) {
+                "Создание архива отменено пользователем"
+            } else {
+                "Покрытие обхода неполное: превышен лимит или обнаружен неподтверждённый объект"
             }
-            let entry = walk_res.map_err(|e| format!("Ошибка обхода {}: {e}", src.display()))?;
-            let p = entry.path();
-            if p == *src {
-                continue;
-            }
-            if let Some(ref out_c) = output_canon {
-                if let Ok(p_canon) = fs::canonicalize(&p) {
-                    if &p_canon == out_c {
-                        continue;
-                    }
-                }
-            }
-            let Ok(rel) = p.strip_prefix(src) else {
-                continue;
-            };
-            let rel_posix = rel
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy().to_string())
-                .collect::<Vec<_>>()
-                .join("/");
-            if rel_posix.is_empty() {
-                continue;
-            }
-            let meta = entry.metadata().ok();
-            let (dos_time, dos_date) =
-                system_time_to_dos_datetime(meta.as_ref().and_then(|m| m.modified().ok()));
-            if entry.file_type().is_dir() {
-                let archive_name = format!("{root_name}/{rel_posix}/");
-                validate_zip_entry_budget(
-                    entries.len() + 1,
-                    0,
-                    total_bytes,
-                    &archive_name,
-                    max_entries,
-                    max_single_file_bytes,
-                    max_total_bytes,
-                )?;
-                entries.push(ZipPlanEntry {
-                    disk_path: p,
-                    archive_name,
-                    is_dir: true,
-                    dos_time,
-                    dos_date,
-                });
-            } else if entry.file_type().is_file() {
-                let sz = meta.map(|m| m.len()).unwrap_or(0);
-                let archive_name = format!("{root_name}/{rel_posix}");
-                total_bytes = total_bytes
-                    .checked_add(sz)
-                    .ok_or_else(|| "Превышен допустимый объём архива ZIP".to_string())?;
-                total_files += 1;
-                validate_zip_entry_budget(
-                    entries.len() + 1,
-                    sz,
-                    total_bytes,
-                    &archive_name,
-                    max_entries,
-                    max_single_file_bytes,
-                    max_total_bytes,
-                )?;
-                entries.push(ZipPlanEntry {
-                    disk_path: p,
-                    archive_name,
-                    is_dir: false,
-                    dos_time,
-                    dos_date,
-                });
-            }
-
-            if entries.len() % 32 == 0 {
-                set_progress(|prog| {
-                    prog.total_files = total_files;
-                    prog.total_bytes = total_bytes;
-                    prog.current_item = format!("Сканирование ({total_files} ф.)…");
-                });
-            }
+            .into());
         }
     }
-
     Ok((entries, total_bytes, total_files))
 }
 
 fn create_zip_archive(
     sources: &[PathBuf],
+    root_proofs: &[String],
     output_path: &Path,
     compression_level: &str,
     cancel: &AtomicBool,
+    ticket: Option<&CoreTicket>,
 ) -> Result<(u64, usize), String> {
     let compression = match compression_level {
         "store" => None,
@@ -913,6 +928,10 @@ fn create_zip_archive(
         p.current_item = "Анализ структуры файлов и папок…".to_string();
     });
 
+    let parent = output_path.parent().ok_or("Недопустимый каталог архива")?;
+    let directory = crate::verified_output::Directory::open(parent).map_err(|e| e.to_string())?;
+    let name = output_path.file_name().ok_or("Недопустимое имя архива")?;
+
     let (entries, total_bytes, total_files) = collect_zip_entries_with_limits(
         sources,
         Some(output_path),
@@ -921,6 +940,20 @@ fn create_zip_archive(
         MAX_ZIP_SINGLE_FILE_BYTES,
         MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES,
     )?;
+
+    if !root_proofs.is_empty() {
+        for (source, expected) in sources.iter().zip(root_proofs) {
+            let planned = entries
+                .iter()
+                .find(|item| &item.disk_path == source)
+                .ok_or("Исходный объект не вошёл в план")?;
+            if selection_proof(&planned.identity)? != *expected {
+                return Err(
+                    "Выбранный исходный объект изменился. Повторите предварительный обход.".into(),
+                );
+            }
+        }
+    }
 
     if cancel.load(Ordering::SeqCst) {
         return Err("Создание архива отменено пользователем".to_string());
@@ -935,24 +968,10 @@ fn create_zip_archive(
         p.percent = 0.0;
     });
 
-    let tmp_name = format!(
-        ".nexus_tmp_{}_{}.zip",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
-    );
-    let tmp_path = output_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(tmp_name);
-    let mut tmp_guard = TempFileCleanupGuard::new(tmp_path.clone());
+    let mut staged = directory.stage().map_err(|e| e.to_string())?;
 
     let write_res: Result<u64, String> = (|| {
-        let file = File::create(&tmp_path)
-            .map_err(|e| format!("Не удалось создать временный ZIP-файл: {e}"))?;
-        let mut writer = BufWriter::with_capacity(256 * 1024, file);
+        let mut writer = BufWriter::with_capacity(256 * 1024, staged.file_mut());
         let mut central_records: Vec<CentralDirRecord> = Vec::with_capacity(entries.len());
         let mut processed_files = 0usize;
         let mut processed_bytes = 0u64;
@@ -963,6 +982,16 @@ fn create_zip_archive(
                 return Err("Создание архива отменено пользователем".to_string());
             }
 
+            let (identity, _pins, file) =
+                verify_source(&item.disk_path, item.is_dir).map_err(|_| {
+                    format!(
+                        "Исходный объект изменился или недоступен: {}",
+                        item.archive_name
+                    )
+                })?;
+            if !same_source(&identity, &item.identity) {
+                return Err(format!("Исходный объект изменился: {}", item.archive_name));
+            }
             let name_bytes = item.archive_name.as_bytes().to_vec();
             if name_bytes.len() > u16::MAX as usize {
                 return Err(format!(
@@ -1029,12 +1058,7 @@ fn create_zip_archive(
                 let data_start = writer
                     .stream_position()
                     .map_err(|e| format!("Ошибка потока ZIP: {e}"))?;
-                let src_file = File::open(&item.disk_path).map_err(|e| {
-                    format!(
-                        "Не удалось прочитать файл {}: {e}",
-                        item.disk_path.display()
-                    )
-                })?;
+                let src_file = file.ok_or("Не подтверждён дескриптор исходного файла")?;
                 let mut reader = BufReader::with_capacity(64 * 1024, src_file);
                 let mut hasher = Hasher::new();
 
@@ -1236,7 +1260,7 @@ fn create_zip_archive(
             .stream_position()
             .map_err(|e| format!("Ошибка конца Central Directory: {e}"))?;
         let cd_size_u64 = cd_end_u64.saturating_sub(cd_offset_u64);
-        if cd_size_u64 > u32::MAX as u64 {
+        if cd_size_u64 > MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES {
             return Err("Превышен размер оглавления ZIP".to_string());
         }
         let cd_size = cd_size_u64 as u32;
@@ -1270,23 +1294,30 @@ fn create_zip_archive(
         writer
             .flush()
             .map_err(|e| format!("Ошибка сброса буфера ZIP: {e}"))?;
+        writer
+            .get_ref()
+            .sync_all()
+            .map_err(|e| format!("Не удалось записать ZIP: {e}"))?;
+        let final_size = writer
+            .get_ref()
+            .metadata()
+            .map_err(|e| e.to_string())?
+            .len();
         drop(writer);
 
         if cancel.load(Ordering::SeqCst) {
             return Err("Создание архива отменено пользователем".to_string());
         }
 
-        if let Err(_first_err) = fs::rename(&tmp_path, output_path) {
-            if output_path.exists() {
-                fs::remove_file(output_path)
-                    .map_err(|e| format!("Не удалось заменить существующий файл: {e}"))?;
-            }
-            fs::rename(&tmp_path, output_path)
-                .map_err(|e| format!("Не удалось сохранить итоговый ZIP-архив: {e}"))?;
+        if let Some(ticket) = ticket {
+            ticket
+                .freeze("Атомарная запись архива")
+                .map_err(|error| error.message)?;
         }
-        tmp_guard.disarm();
+        staged
+            .publish(name)
+            .map_err(|e| format!("Не удалось опубликовать архив. Выберите свободное имя: {e}"))?;
 
-        let final_size = fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
         Ok(final_size)
     })();
 
@@ -1296,168 +1327,9 @@ fn create_zip_archive(
     }
 }
 
-fn create_rar_archive_with_exe(
-    rar_exe_opt: Option<PathBuf>,
-    sources: &[PathBuf],
-    output_path: &Path,
-    compression_level: &str,
-    cancel: &AtomicBool,
-) -> Result<(u64, usize), String> {
-    let Some(rar_exe) = rar_exe_opt else {
-        return Err(
-            "Архиватор WinRAR (Rar.exe / WinRAR.exe) не обнаружен в системе. Установите WinRAR для создания RAR-архивов или выберите формат ZIP."
-                .to_string(),
-        );
-    };
-
-    if cancel.load(Ordering::SeqCst) {
-        return Err("Создание RAR-архива отменено пользователем".to_string());
-    }
-
-    let m_flag = match compression_level {
-        "store" => "-m0",
-        "fast" => "-m1",
-        "max" => "-m5",
-        _ => "-m3",
-    };
-
-    set_progress(|p| {
-        p.phase = "scanning".to_string();
-        p.current_item = "Подсчёт файлов для RAR…".to_string();
-    });
-
-    let mut total_bytes = 0u64;
-    let mut total_files = 0usize;
-    for s in sources {
-        let (sz, cnt) = compute_path_stats(s, Some(cancel))?;
-        total_bytes = total_bytes.saturating_add(sz);
-        total_files += cnt;
-    }
-
-    if cancel.load(Ordering::SeqCst) {
-        return Err("Создание RAR-архива отменено пользователем".to_string());
-    }
-
-    let tmp_name = format!(
-        "nexus_tmp_{}_{}.rar",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
-    );
-    let tmp_path = output_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(tmp_name);
-    let mut tmp_guard = TempFileCleanupGuard::new(tmp_path.clone());
-
-    set_progress(|p| {
-        p.phase = "compressing".to_string();
-        p.total_files = total_files;
-        p.total_bytes = total_bytes;
-        p.current_item = format!(
-            "Упаковка через {}…",
-            rar_exe
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "Rar.exe".to_string())
-        );
-        p.percent = 12.0;
-    });
-
-    let mut cmd = Command::new(&rar_exe);
-    cmd.arg("a")
-        .arg("-y")
-        .arg("-r")
-        .arg("-ep1")
-        .arg(m_flag)
-        .arg("--")
-        .arg(&tmp_path);
-    for src in sources {
-        cmd.arg(src);
-    }
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("Не удалось запустить {}: {e}", rar_exe.display()))?;
-    let child_arc = Arc::new(Mutex::new(child));
-    if let Ok(mut slot) = ACTIVE_RAR_CHILD.lock() {
-        *slot = Some(Arc::clone(&child_arc));
-    }
-
-    let rar_started = Instant::now();
-    let wait_res = loop {
-        if cancel.load(Ordering::SeqCst) {
-            terminate_rar_child_tree(&child_arc);
-            break Err("Создание RAR-архива отменено пользователем".to_string());
-        }
-        if rar_started.elapsed() > RAR_EXECUTION_TIMEOUT {
-            terminate_rar_child_tree(&child_arc);
-            break Err("Превышено время ожидания процесса Rar.exe".to_string());
-        }
-        let status_opt = {
-            let mut c = child_arc
-                .lock()
-                .map_err(|_| "Блокировка процесса RAR".to_string())?;
-            c.try_wait()
-                .map_err(|e| format!("Ошибка ожидания Rar.exe: {e}"))?
-        };
-        if let Some(status) = status_opt {
-            if status.success() {
-                break Ok(());
-            }
-            let code = status.code().unwrap_or(-1);
-            let mut detail = String::new();
-            if let Ok(mut c) = child_arc.lock() {
-                if let Some(mut err_pipe) = c.stderr.take() {
-                    let _ = err_pipe.read_to_string(&mut detail);
-                }
-            }
-            let trimmed = detail.trim();
-            if trimmed.is_empty() {
-                break Err(format!("Архиватор завершил работу с кодом {code}"));
-            }
-            break Err(format!("Ошибка архиватора (код {code}): {trimmed}"));
-        }
-        set_progress(|p| {
-            if p.percent < 92.0 {
-                p.percent = (p.percent + 1.5).min(92.0);
-            }
-        });
-        std::thread::sleep(Duration::from_millis(80));
-    };
-
-    if let Ok(mut slot) = ACTIVE_RAR_CHILD.lock() {
-        *slot = None;
-    }
-
-    wait_res?;
-
-    if !tmp_path.is_file() {
-        return Err("Архиватор не создал выходной .rar файл".to_string());
-    }
-
-    if let Err(_first_err) = fs::rename(&tmp_path, output_path) {
-        if output_path.exists() {
-            fs::remove_file(output_path)
-                .map_err(|e| format!("Не удалось заменить существующий RAR-архив: {e}"))?;
-        }
-        fs::rename(&tmp_path, output_path)
-            .map_err(|e| format!("Не удалось сохранить итоговый RAR-архив: {e}"))?;
-    }
-    tmp_guard.disarm();
-
-    let final_size = fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
-    Ok((final_size, total_files))
-}
-
-fn create_archive_sync(
+fn create_archive(
     req: ArchiveCreateRequest,
-    rar_override: Option<Option<PathBuf>>,
+    ticket: Option<CoreTicket>,
 ) -> Result<ArchiveCreateResult, String> {
     if req.sources.is_empty() {
         return Err("Добавьте хотя бы один файл или папку для архивации".to_string());
@@ -1469,40 +1341,26 @@ fn create_archive_sync(
     }
 
     let dest_dir = PathBuf::from(req.destination_dir.trim());
-    if !dest_dir.is_dir() {
-        return Err(format!(
-            "Папка назначения не существует: {}",
-            req.destination_dir
-        ));
-    }
-
     let file_name = sanitize_archive_name(&req.archive_name, &format_norm)?;
     let output_path = dest_dir.join(file_name);
 
+    if format_norm == "zip" && ticket.is_some() && req.source_proofs.len() != req.sources.len() {
+        return Err("Повторите предварительный обход исходных объектов".into());
+    }
     let mut source_paths = Vec::with_capacity(req.sources.len());
+    let mut root_proofs = Vec::with_capacity(req.sources.len());
     let mut seen_src = HashSet::new();
-    for s in &req.sources {
-        let p = PathBuf::from(s.trim());
-        if !p.exists() {
-            return Err(format!("Исходный объект не найден: {s}"));
-        }
-        let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
-        let key = canon.to_string_lossy().to_lowercase();
-        if !seen_src.insert(key) {
-            continue;
-        }
-        if let Some(out_parent) = output_path.parent() {
-            if let Ok(canon_parent) = fs::canonicalize(out_parent) {
-                let candidate_out = canon_parent.join(output_path.file_name().unwrap_or_default());
-                if candidate_out == canon {
-                    return Err("Нельзя перезаписать один из исходных файлов".to_string());
-                }
+    for (index, source) in req.sources.iter().enumerate() {
+        let path = PathBuf::from(source.trim());
+        if seen_src.insert(path.to_string_lossy().to_lowercase()) {
+            source_paths.push(path);
+            if let Some(proof) = req.source_proofs.get(index) {
+                root_proofs.push(proof.clone());
             }
         }
-        source_paths.push(p);
     }
 
-    let op_guard = ArchiveOperationGuard::try_acquire()?;
+    let op_guard = ArchiveOperationGuard::try_acquire(ticket.clone())?;
     let cancel_token = op_guard.token();
 
     set_progress(|p| {
@@ -1522,23 +1380,13 @@ fn create_archive_sync(
     let res = match format_norm.as_str() {
         "zip" => create_zip_archive(
             &source_paths,
+            &root_proofs,
             &output_path,
             &req.compression_level,
             &cancel_token,
+            ticket.as_ref(),
         ),
-        "rar" => {
-            let rar_exe = match rar_override {
-                Some(ov) => ov,
-                None => find_rar_executable(),
-            };
-            create_rar_archive_with_exe(
-                rar_exe,
-                &source_paths,
-                &output_path,
-                &req.compression_level,
-                &cancel_token,
-            )
-        }
+        "rar" => Err(RAR_RESTRICTED.to_owned()),
         _ => unreachable!(),
     };
 
@@ -1573,10 +1421,60 @@ fn create_archive_sync(
 }
 
 #[tauri::command]
-pub async fn archive_create(req: ArchiveCreateRequest) -> Result<ArchiveCreateResult, String> {
-    tauri::async_runtime::spawn_blocking(move || create_archive_sync(req, None))
-        .await
-        .map_err(|e| format!("Ошибка потока архивации: {e}"))?
+pub async fn archive_create(
+    app: tauri::AppHandle,
+    core: tauri::State<'_, CoreState>,
+    req: ArchiveCreateRequest,
+) -> Result<ArchiveCreateResult, String> {
+    let rar = req.format.trim().eq_ignore_ascii_case("rar");
+    aurora_core::run(
+        app,
+        core.0.clone(),
+        if rar {
+            CoreKind::RarCreate
+        } else {
+            CoreKind::ZipCreate
+        },
+        true,
+        move |ticket| {
+            let result = create_archive(req, Some(ticket.clone())).map_err(|message| {
+                let error = if ticket.cancelled() {
+                    CoreError::cancelled("scripts")
+                } else {
+                    CoreError::new(
+                        "archive_create_failed",
+                        if rar {
+                            CoreCategory::Unsupported
+                        } else {
+                            CoreCategory::InternalError
+                        },
+                        "scripts",
+                        "Архив не создан.",
+                    )
+                };
+                CoreFailure::legacy(error, message)
+            })?;
+            Ok(CoreDone::new(
+                result.clone(),
+                CoreOutcome::counts(
+                    "ZIP-архив создан.",
+                    result.total_files as u64,
+                    0,
+                    Some(result.size_bytes),
+                ),
+            ))
+        },
+    )
+    .await
+    .map_err(CoreFailure::old_message)
+}
+
+#[cfg(test)]
+fn create_archive_sync(
+    req: ArchiveCreateRequest,
+    _: Option<Option<PathBuf>>,
+) -> Result<ArchiveCreateResult, String> {
+    create_archive(req, None)
 }
 
 #[cfg(test)]
@@ -1586,6 +1484,54 @@ mod tests {
     use std::io::Read;
 
     static TEST_ARCHIVE_SERIALIZE: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+    #[test]
+    fn archive_rejects_changed_selection_and_bounded_walk_reports_partial() {
+        let fixture = tempfile::tempdir().unwrap();
+        let src = fixture.path().join("данные.txt");
+        fs::write(&src, b"first").unwrap();
+        let proof = selection_proof(&verify_source(&src, false).unwrap().0).unwrap();
+        fs::rename(&src, fixture.path().join("prior.txt")).unwrap();
+        fs::write(&src, b"second").unwrap();
+        let cancel = AtomicBool::new(false);
+        let dest = fixture.path().join("result.zip");
+        assert!(
+            create_zip_archive(&[src.clone()], &[proof], &dest, "fast", &cancel, None)
+                .is_err_and(|err| err.contains("изменился"))
+        );
+        assert!(!dest.exists());
+        let mut budget = WalkBudget::new(&cancel);
+        budget.items = MAX_WALK_ITEMS;
+        let mut called = false;
+        assert!(
+            !walk_source(&src, 0, &mut budget, &mut |_, _, _| {
+                called = true;
+                Ok(())
+            })
+            .unwrap()
+        );
+        assert!(!called);
+    }
+
+    #[test]
+    fn archive_refuses_existing_target_after_compression() {
+        let fixture = tempfile::tempdir().unwrap();
+        let src = fixture.path().join("source.txt");
+        let dest = fixture.path().join("result.zip");
+        fs::write(&src, b"first").unwrap();
+        fs::write(&dest, b"previous").unwrap();
+        let cancel = AtomicBool::new(false);
+        assert!(create_zip_archive(&[src], &[], &dest, "store", &cancel, None).is_err());
+        assert_eq!(fs::read(&dest).unwrap(), b"previous");
+        assert_eq!(fs::read_dir(fixture.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn archive_rar_restriction_has_a_core_operation_kind() {
+        assert!(CoreKind::ZipCreate.conflicts(CoreKind::RarCreate));
+        assert!(CoreKind::RarCreate.heavy());
+        assert!(!archive_get_capabilities().rar_available);
+    }
 
     fn make_temp_test_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1706,6 +1652,7 @@ mod tests {
 
         let result = create_archive_sync(
             ArchiveCreateRequest {
+                source_proofs: vec![],
                 format: "zip".to_string(),
                 sources: vec![
                     file1.to_string_lossy().to_string(),
@@ -1766,6 +1713,7 @@ mod tests {
 
         let result = create_archive_sync(
             ArchiveCreateRequest {
+                source_proofs: vec![],
                 format: "zip".to_string(),
                 sources: vec![
                     empty_folder.to_string_lossy().to_string(),
@@ -1842,7 +1790,7 @@ mod tests {
             MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES,
         )
         .unwrap_err();
-        assert!(too_many_entries.contains("65535") || too_many_entries.contains("65 535"));
+        assert!(too_many_entries.contains(&MAX_ZIP_ENTRIES.to_string()));
 
         // Проверка раннего прерывания обхода каталога при отмене и при лимите байт
         let root = make_temp_test_dir("limits_cancel");
@@ -1882,13 +1830,13 @@ mod tests {
         assert!(!out_zip.exists());
 
         // Проверка защиты от параллельной операции архивации
-        let g1 = ArchiveOperationGuard::try_acquire().expect("first acquire works");
-        let second_err = ArchiveOperationGuard::try_acquire()
+        let g1 = ArchiveOperationGuard::try_acquire(None).expect("first acquire works");
+        let second_err = ArchiveOperationGuard::try_acquire(None)
             .err()
             .expect("second must reject");
         assert!(second_err.contains("текущей операции"));
         drop(g1);
-        assert!(ArchiveOperationGuard::try_acquire().is_ok());
+        assert!(ArchiveOperationGuard::try_acquire(None).is_ok());
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1904,6 +1852,7 @@ mod tests {
 
         let err = create_archive_sync(
             ArchiveCreateRequest {
+                source_proofs: vec![],
                 format: "rar".to_string(),
                 sources: vec![file1.to_string_lossy().to_string()],
                 destination_dir: out_dir.to_string_lossy().to_string(),
@@ -1915,50 +1864,10 @@ mod tests {
         .expect_err("Missing WinRAR must return an error");
 
         assert!(
-            err.contains("WinRAR"),
+            err.contains("внешний архиватор"),
             "Expected message mentioning WinRAR, got: {err}"
         );
         assert!(!out_dir.join("should_fail.rar").exists());
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn creates_real_rar_when_archiver_installed() {
-        let _guard = TEST_ARCHIVE_SERIALIZE.lock().unwrap();
-        let Some(rar_exe) = find_rar_executable() else {
-            println!("WinRAR not installed on test host — real RAR CLI test skipped");
-            return;
-        };
-        let root = make_temp_test_dir("rar");
-        let src_dir = root.join("payload");
-        fs::create_dir_all(&src_dir).unwrap();
-        let file1 = src_dir.join("readme.txt");
-        fs::write(&file1, b"real rar payload check").unwrap();
-        let out_dir = root.join("out");
-        fs::create_dir_all(&out_dir).unwrap();
-
-        let result = create_archive_sync(
-            ArchiveCreateRequest {
-                format: "rar".to_string(),
-                sources: vec![src_dir.to_string_lossy().to_string()],
-                destination_dir: out_dir.to_string_lossy().to_string(),
-                archive_name: "real_pack".to_string(),
-                compression_level: "fast".to_string(),
-            },
-            Some(Some(rar_exe)),
-        )
-        .expect("RAR creation via WinRAR CLI should succeed");
-
-        let rar_path = PathBuf::from(&result.archive_path);
-        assert!(rar_path.is_file());
-        let mut head = [0u8; 6];
-        File::open(&rar_path)
-            .unwrap()
-            .read_exact(&mut head)
-            .unwrap();
-        // Настоящая сигнатура RAR4/RAR5: "Rar!\x1A\x07"
-        assert_eq!(&head, b"Rar!\x1a\x07");
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1984,7 +1893,7 @@ mod tests {
         let worker_out = existing_zip.clone();
 
         let handle = std::thread::spawn(move || {
-            create_zip_archive(&worker_src, &worker_out, "max", &cancel)
+            create_zip_archive(&worker_src, &[], &worker_out, "max", &cancel, None)
         });
         std::thread::sleep(Duration::from_millis(5));
         cancel_trigger.store(true, Ordering::SeqCst);
@@ -1998,7 +1907,7 @@ mod tests {
         let leftovers: Vec<_> = fs::read_dir(&out_dir)
             .unwrap()
             .flatten()
-            .filter(|e| e.file_name().to_string_lossy().contains("nexus_tmp_"))
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
             .collect();
         assert!(
             leftovers.is_empty(),
@@ -2010,6 +1919,7 @@ mod tests {
         // Ошибка отсутствующего источника также возвращает понятную ошибку и не создаёт мусор
         let err = create_archive_sync(
             ArchiveCreateRequest {
+                source_proofs: vec![],
                 format: "zip".to_string(),
                 sources: vec![src_dir.join("missing.bin").to_string_lossy().to_string()],
                 destination_dir: out_dir.to_string_lossy().to_string(),

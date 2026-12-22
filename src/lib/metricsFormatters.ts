@@ -2,7 +2,7 @@ export const HISTORY_LENGTH = 60;
 
 export interface HistoryPoint {
   timestamp: string;
-  cpu: number;
+  cpu: number | null;
   ram: number;
 }
 
@@ -196,8 +196,8 @@ export function getLoadBarStyles(
   };
 }
 
-export const CLASSIC_ZIP_MAX_BYTES = 0xffffffff;
-export const CLASSIC_ZIP_MAX_ENTRIES = 65535;
+export const CLASSIC_ZIP_MAX_BYTES = 0xfffffffe;
+export const CLASSIC_ZIP_MAX_ENTRIES = 65534;
 
 export function evaluateZipLimits(
   format: "zip" | "rar",
@@ -207,10 +207,10 @@ export function evaluateZipLimits(
 ): string | null {
   if (format !== "zip") return null;
   if (oversizedSingle || totalBytes > CLASSIC_ZIP_MAX_BYTES) {
-    return "Суммарный объём или размер файла превышает лимит классического ZIP (4 ГБ). Выберите формат RAR или разделите файлы.";
+    return "Суммарный объём или размер файла превышает лимит классического ZIP (4 ГБ). Разделите файлы.";
   }
   if (totalEntries > CLASSIC_ZIP_MAX_ENTRIES) {
-    return "Число объектов превышает лимит классического ZIP (65 535 записей). Выберите формат RAR.";
+    return "Число объектов превышает лимит классического ZIP (65 534 записи). Разделите файлы.";
   }
   return null;
 }

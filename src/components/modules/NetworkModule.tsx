@@ -1,10 +1,15 @@
 import { appendRtt, formatJitter, JITTER_HELP, summarizeRtt, type RttSample } from "../../lib/latencyHistory";
+import { getMotion } from "../../lib/auroraAppearance";
+import { workspaceEntrance } from "../../lib/auroraMotion";
+import { useToolDestination } from "../../hooks/useToolDestination";
 import { useWorkspaceState } from "../../hooks/useWorkspaceState";
 import { ModuleHeader } from "../ui/ModuleHeader";
 import type { NetworkSpeedSample } from "../../lib/networkHistory";
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import { lazy, Suspense, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
+import type { IntelligenceView } from "./NetworkIntelligence";
+import type { QualityView } from "./NetworkDiagnostics";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   Activity,
@@ -43,6 +48,10 @@ interface NetworkConnection {
   process_name: string;
   icon_base64: string | null;
 }
+
+const NetworkIntelligence = lazy(() => import("./NetworkIntelligence").then(module => ({ default: module.NetworkIntelligence })));
+
+const NetworkDiagnostics = lazy(() => import("./NetworkDiagnostics").then(module => ({ default: module.NetworkDiagnostics })));
 
 type SocketFilter = "all" | "established" | "listen" | "udp";
 
@@ -151,7 +160,8 @@ export function NetworkModule({ c }: { c: NexusController }) {
   const [menu, setMenu] = useState<{ x: number; y: number; conn: NetworkConnection } | null>(null);
   const menuElement = useRef<HTMLDivElement>(null);
   const menuOrigin = useRef<HTMLElement | null>(null);
-  const [view, setView] = useWorkspaceState<"overview" | "sockets" | "diagnostics" | "optimizer">("network.view", "overview");
+  const [view, setView] = useWorkspaceState<"overview" | "sockets" | "diagnostics" | "optimizer" | IntelligenceView | QualityView>("network.view", "overview");
+  useToolDestination("network", setView);
   const [toolsVisited, setToolsVisited] = useState(view === "diagnostics" || view === "optimizer");
   const { connections, received, loading, error, setError, fetchConnections } = useSocketConnections(view === "sockets" && c.windowVisible);
   const closeMenu = useCallback(() => setMenu(null), []);
@@ -246,11 +256,8 @@ export function NetworkModule({ c }: { c: NexusController }) {
     <>
       <motion.div
         key="network"
-        initial={{ opacity: 0, y: 6 }}
-        animate={{ opacity: 1, y: 0 }}
-        exit={{ opacity: 0, y: -4 }}
-        transition={{ duration: 0.16, ease: "easeOut" }}
-        className="avs-module avs-network w-full space-y-4"
+        {...workspaceEntrance()}
+        className="avs-module avs-network w-full space-y-4" data-tool-id={"network."+view}
       >
         <ModuleHeader module="network"
           title="Сетевой анализатор"
@@ -260,7 +267,13 @@ export function NetworkModule({ c }: { c: NexusController }) {
           {([
             ["overview", "Обзор сети"],
             ["sockets", "Расширенные подключения"],
-            ["diagnostics", "Диагностика и DNS"],
+            ["ip", "IP Intelligence"],
+            ["dns", "DNS Lookup"],
+            ["tls", "SSL Inspector"],
+            ["benchmark", "DNS Benchmark"],
+            ["quality", "Диагностика"],
+            ["latency", "Монитор задержки"],
+            ["diagnostics", "Быстрый пинг"],
             ["optimizer", "Оптимизатор"],
           ] as const).map(([id, label]) => (
             <button key={id} type="button" aria-pressed={view === id} onClick={() => {
@@ -276,10 +289,16 @@ export function NetworkModule({ c }: { c: NexusController }) {
           )}
         </div>
 
+        {(view === "benchmark" || view === "quality" || view === "latency") && <Suspense fallback={<p role="status">Открываем сетевой инструмент…</p>}>
+          <NetworkDiagnostics key={view} view={view} />
+        </Suspense>}
         <div hidden={view !== "overview"}>
           <NetworkOverview c={c} active={view === "overview" && c.windowVisible} />
         </div>
-        {toolsVisited && <NetworkToolkit view={view} active={c.windowVisible} />}
+        {toolsVisited && <NetworkToolkit view={view} active={c.windowVisible} openBenchmark={() => setView("benchmark")} />}
+        {(view === "ip" || view === "dns" || view === "tls") && <Suspense fallback={<p role="status">Открываем сетевой инструмент…</p>}>
+          <NetworkIntelligence key={view} view={view} />
+        </Suspense>}
         {view === "sockets" && (
           <div className="space-y-4">
             {/* Сетевая телеметрия */}
@@ -410,10 +429,10 @@ export function NetworkModule({ c }: { c: NexusController }) {
             ref={menuElement}
             aria-label="Действия с подключением"
             role="menu"
-            initial={{ opacity: 0, scale: 0.95, y: -4 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.96 }}
-            transition={{ type: "spring", stiffness: 520, damping: 34 }}
+            {...(getMotion()==="full"?{
+              initial:{opacity:0,scale:.95,y:-4},animate:{opacity:1,scale:1,y:0},exit:{opacity:0,scale:.96},
+              transition:{type:"spring",stiffness:520,damping:34},
+            }:workspaceEntrance())}
             style={{ left: menu.x, top: menu.y }}
             onMouseDown={(event) => event.stopPropagation()}
             onContextMenu={(event) => event.preventDefault()}
@@ -822,12 +841,12 @@ function LiveNetworkSpeedChart({
             >
               <defs>
                 <linearGradient id="netRxGrad" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor="#00D5E8" stopOpacity="0.24" />
-                  <stop offset="100%" stopColor="#00D5E8" stopOpacity="0" />
+                  <stop offset="0%" stopColor="var(--aurora-chart-a)" stopOpacity="0.24" />
+                  <stop offset="100%" stopColor="var(--aurora-chart-a)" stopOpacity="0" />
                 </linearGradient>
                 <linearGradient id="netTxGrad" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor="#818CF8" stopOpacity="0.18" />
-                  <stop offset="100%" stopColor="#818CF8" stopOpacity="0" />
+                  <stop offset="0%" stopColor="var(--aurora-chart-b)" stopOpacity="0.18" />
+                  <stop offset="100%" stopColor="var(--aurora-chart-b)" stopOpacity="0" />
                 </linearGradient>
               </defs>
 
@@ -838,7 +857,7 @@ function LiveNetworkSpeedChart({
                   y1={height * ratio}
                   x2={width}
                   y2={height * ratio}
-                  stroke="#202B38"
+                  stroke="var(--aurora-divider)"
                   strokeOpacity="0.7"
                   strokeDasharray="4 4"
                   strokeWidth="1"
@@ -849,7 +868,7 @@ function LiveNetworkSpeedChart({
               <path
                 d={txPaths.line}
                 fill="none"
-                stroke="#818CF8"
+                stroke="var(--aurora-chart-b)"
                 strokeWidth="2"
                 strokeLinecap="round"
                 strokeLinejoin="round"
@@ -860,7 +879,7 @@ function LiveNetworkSpeedChart({
               <path
                 d={rxPaths.line}
                 fill="none"
-                stroke="#00D5E8"
+                stroke="var(--aurora-chart-a)"
                 strokeWidth="2.2"
                 strokeLinecap="round"
                 strokeLinejoin="round"
@@ -999,15 +1018,9 @@ function NetworkOverview({ c, active }: { c: NexusController; active: boolean })
   useEffect(() => {
     if (!active) return;
     probeScope.current = { pending: false };
-    void runHealthProbe();
-    const timer = window.setInterval(() => {
-      void runHealthProbe();
-    }, 2500);
-    return () => {
-      probeScope.current = null;
-      window.clearInterval(timer);
-    };
-  }, [active, activeAdapter?.id, runHealthProbe]);
+    setProbing(false);
+    return () => { probeScope.current = null; };
+  }, [active, activeAdapter?.id, activeGateway]);
 
   const { avgMs: avgPing, jitterMs, successes, lossPct: packetLossPct } = summarizeRtt(rttHistory);
 
@@ -1244,7 +1257,7 @@ function NetworkOverview({ c, active }: { c: NexusController; active: boolean })
                       : `${latestProbe.gateway_ping_ms} мс · ОК`
                     : latestProbe
                     ? "Недоступен"
-                    : probeFailure ? "Нет замера" : "Замер…"}
+                    : probing ? "Замер…" : "Нет замера"}
                 </div>
               </div>
 
@@ -1260,7 +1273,7 @@ function NetworkOverview({ c, active }: { c: NexusController; active: boolean })
                   }`}
                 >
                   {latestProbe == null
-                    ? (probeFailure ? "Нет замера" : "Замер…")
+                    ? (probing ? "Замер…" : "Нет замера")
                     : latestProbe.external_reachable
                     ? `${latestProbe.external_ping_ms === 0 ? "<1" : latestProbe.external_ping_ms ?? "—"} мс (${latestProbe.external_method})`
                     : "Нет ответа"}
@@ -1332,22 +1345,12 @@ interface StabilityReport {
 const formatRtt = (value: number | null, digits = 0) =>
   value === null ? "Н/Д" : `${value.toFixed(digits)} мс`;
 
-interface DnsBenchRow {
-  name: string;
-  server: string;
-  ms: number | null;
-  method?: string;
-}
-
-function NetworkToolkit({ view, active }: { view: "overview" | "sockets" | "diagnostics" | "optimizer"; active: boolean }) {
+function NetworkToolkit({ view, active, openBenchmark }: { view: "overview" | "sockets" | "diagnostics" | "optimizer" | IntelligenceView | QualityView; active: boolean; openBenchmark: () => void }) {
   const [host, setHost] = useState(PROBE_TARGETS[0].host);
   const [running, setRunning] = useState(false);
   const [progress, setProgress] = useState(0);
   const [report, setReport] = useState<StabilityReport | null>(null);
   const [probeError, setProbeError] = useState("");
-  const [dnsRows, setDnsRows] = useState<DnsBenchRow[]>([]);
-  const [dnsBusy, setDnsBusy] = useState(false);
-  const [dnsError, setDnsError] = useState("");
   const [optStatus, setOptStatus] = useState<NetworkOptimizerStatus | null>(null);
   const [optBusy, setOptBusy] = useState<"packet" | "ethernet" | null>(null);
   const [optNotice, setOptNotice] = useState<string | null>(null);
@@ -1379,7 +1382,7 @@ function NetworkToolkit({ view, active }: { view: "overview" | "sockets" | "diag
   }, []);
 
   const handleTogglePacketPriority = async () => {
-    if (!optStatus || optBusy) return;
+    if (!optStatus?.can_modify || optBusy) return;
     const nextEnabled = !optStatus.packet_priority_enabled;
     setOptBusy("packet");
     setOptError(null);
@@ -1396,7 +1399,7 @@ function NetworkToolkit({ view, active }: { view: "overview" | "sockets" | "diag
   };
 
   const handleToggleEthernetTuned = async () => {
-    if (!optStatus || optBusy) return;
+    if (!optStatus?.can_modify || optBusy) return;
     const nextEnabled = !optStatus.ethernet_tuned;
     setOptBusy("ethernet");
     setOptError(null);
@@ -1411,11 +1414,6 @@ function NetworkToolkit({ view, active }: { view: "overview" | "sockets" | "diag
       setOptBusy(null);
     }
   };
-
-  const fastest = dnsRows.reduce<number | null>((best, row) => {
-    if (row.ms == null) return best;
-    return best == null ? row.ms : Math.min(best, row.ms);
-  }, null);
 
   const lossClass = !report
     ? "text-[#8292A3]"
@@ -1447,6 +1445,9 @@ function NetworkToolkit({ view, active }: { view: "overview" | "sockets" | "diag
           </button>
         </div>
 
+        {optStatus && !optStatus.can_modify && <p role="status" className="mt-3 text-xs text-amber-200">
+          Статус доступен для просмотра. Изменение MMCSS и параметров Ethernet требует прав администратора и подтверждённого состояния резерва.
+        </p>}
         <div className="mt-3 grid gap-3 lg:grid-cols-2">
           <div className="flex items-center justify-between gap-4 rounded-lg border border-[#202B38] bg-[#0B0E14] p-3.5">
             <div className="min-w-0">
@@ -1459,7 +1460,7 @@ function NetworkToolkit({ view, active }: { view: "overview" | "sockets" | "diag
             </div>
             <button
               type="button"
-              disabled={!optStatus || optBusy !== null}
+              disabled={!optStatus?.can_modify || optBusy !== null}
               onClick={() => void handleTogglePacketPriority()}
               className={`shrink-0 cursor-pointer rounded-lg border px-3 py-1.5 font-mono text-xs font-semibold transition-colors disabled:opacity-50 ${
                 optStatus?.packet_priority_enabled
@@ -1486,7 +1487,7 @@ function NetworkToolkit({ view, active }: { view: "overview" | "sockets" | "diag
             </div>
             <button
               type="button"
-              disabled={!optStatus || optBusy !== null}
+              disabled={!optStatus?.can_modify || optBusy !== null}
               onClick={() => void handleToggleEthernetTuned()}
               className={`shrink-0 cursor-pointer rounded-lg border px-3 py-1.5 font-mono text-xs font-semibold transition-colors disabled:opacity-50 ${
                 optStatus?.ethernet_tuned
@@ -1623,72 +1624,9 @@ function NetworkToolkit({ view, active }: { view: "overview" | "sockets" | "diag
         )}
       </section>
 
-      <section className="nexus-panel overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#202B38] px-5 py-3.5">
-          <div>
-            <h3 className="text-sm font-semibold text-[#E5EDF5]">Сравнение резолверов DNS</h3>
-            <p className="text-xs text-[#8292A3]">Замер времени отклика публичных и провайдерских серверов</p>
-          </div>
-          <button
-            type="button"
-            disabled={dnsBusy}
-            onClick={() => {
-              setDnsBusy(true);
-              setDnsError("");
-              void invoke<DnsBenchRow[]>("benchmark_dns")
-                .then(setDnsRows)
-                .catch((err) => setDnsError(String(err)))
-                .finally(() => setDnsBusy(false));
-            }}
-            className="cyber-btn cursor-pointer px-4 py-2 font-mono text-xs font-semibold text-[#00D5E8] disabled:opacity-50"
-          >
-            {dnsBusy ? "ИЗМЕРЕНИЕ…" : "ТЕСТИРОВАТЬ СКОРОСТЬ DNS"}
-          </button>
-        </div>
-        {dnsError && <p className="px-5 py-2 text-xs text-rose-300">{dnsError}</p>}
-        <table className="w-full text-left text-xs">
-          <thead className="border-b border-[#202B38] bg-[#0B0E14] text-[#8292A3]">
-            <tr>
-              <th className="px-5 py-2.5 font-medium">Провайдер DNS</th>
-              <th className="px-5 py-2.5 font-medium">Узел</th>
-              <th className="px-5 py-2.5 font-medium">Метод</th>
-              <th className="px-5 py-2.5 font-medium">Время отклика</th>
-            </tr>
-          </thead>
-          <tbody>
-            {(dnsRows.length > 0
-              ? dnsRows
-              : [
-                  { name: "Cloudflare DNS", server: "1.1.1.1", ms: null, method: "UDP DNS" },
-                  { name: "Google Public DNS", server: "8.8.8.8", ms: null, method: "UDP DNS" },
-                  { name: "Quad9 Security DNS", server: "9.9.9.9", ms: null, method: "UDP DNS" },
-                  { name: "Текущий провайдер", server: "Системный", ms: null, method: "UDP DNS" },
-                ]
-            ).map((row) => (
-              <tr key={row.name} className="border-b border-[#202B38]/60 last:border-0">
-                <td className="px-5 py-3 text-[#E5EDF5]">
-                  <span className="font-medium">{row.name}</span>
-                  {fastest != null && row.ms === fastest && (
-                    <span className="ml-2 rounded border border-[#00D5E8]/35 bg-[#00D5E8]/12 px-2 py-0.5 font-mono text-[10px] font-semibold text-[#00D5E8]">
-                      Оптимальный
-                    </span>
-                  )}
-                </td>
-                <td className="px-5 py-3 font-mono text-[#8292A3]">{row.server}</td>
-                <td className="px-5 py-3">
-                  <span className="rounded border border-[#202B38] bg-[#0B0E14] px-2 py-0.5 font-mono text-[10px] text-[#8292A3]">
-                    {row.method || "UDP DNS"}
-                  </span>
-                </td>
-                <td className="px-5 py-3 font-mono font-semibold text-[#E5EDF5]">
-                  {row.ms == null
-                    ? <span className="text-[#8292A3]">{dnsRows.length ? "Нет результатов" : "Не проверено"}</span>
-                    : `${row.ms} мс`}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+      <section className="nexus-panel flex flex-wrap items-center justify-between gap-2 p-4">
+        <p className="text-sm">Сравнение резолверов с повторными запросами и статистикой.</p>
+        <button className="nexus-button" type="button" onClick={openBenchmark}>Открыть DNS Benchmark</button>
       </section>
       </div>
     </div>

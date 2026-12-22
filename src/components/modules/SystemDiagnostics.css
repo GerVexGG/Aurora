@@ -1,0 +1,113 @@
+.avs-diagnostics {
+  display: grid;
+  gap: 1rem;
+  min-width: 0;
+  --diag-border: rgba(142, 167, 206, .18);
+  --diag-muted: var(--nexus-text-muted, #a0aec4);
+  --diag-cyan: #75dfef;
+  --diag-panel: rgba(18, 24, 41, .82);
+}
+.avs-diag-tabs { flex-wrap: wrap; }
+.avs-diag-tabs button[aria-pressed="true"] {
+  color: var(--diag-cyan);
+  border-color: rgba(117, 223, 239, .34);
+  background: rgba(92, 188, 220, .12);
+}
+.avs-diag-controls, .avs-diag-meta, .avs-diag-operation {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .55rem .75rem;
+}
+.avs-diag-controls .nexus-button, .avs-diag-controls label {
+  display: inline-flex;
+  align-items: center;
+  gap: .45rem;
+}
+.avs-diag-meta, .avs-diag-operation {
+  justify-content: space-between;
+  border: 1px solid var(--diag-border);
+  border-radius: .8rem;
+  padding: .7rem .9rem;
+  background: var(--diag-panel);
+}
+.avs-diag-meta small { display: block; color: var(--diag-muted); margin-top: .15rem; }
+.avs-diag-operation progress { accent-color: var(--diag-cyan); width: min(15rem, 45%); }
+.avs-diag-controls input, .avs-diag-controls select {
+  min-width: 0;
+  max-width: 100%;
+  padding: .42rem .65rem;
+  border: 1px solid var(--diag-border);
+  border-radius: .55rem;
+  background: #121a2c;
+  color: #e9f2ff;
+}
+.avs-diag-controls input { width: min(16rem, 100%); }
+.avs-diag-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr));
+  gap: .7rem;
+  align-items: start;
+}
+.avs-diag-card, .avs-diag-finding, .avs-diag-driver, .avs-diag-sources, .avs-diag-message {
+  min-width: 0;
+  border: 1px solid var(--diag-border);
+  border-radius: .75rem;
+  background: var(--diag-panel);
+}
+.avs-diagnostics details > summary {
+  display: flex;
+  align-items: center;
+  gap: .65rem;
+  min-height: 2.6rem;
+  padding: .6rem .85rem;
+  color: #e7effc;
+  cursor: pointer;
+  font-weight: 620;
+  overflow-wrap: anywhere;
+  list-style: none;
+}
+.avs-diagnostics details > summary::-webkit-details-marker { display: none; }
+.avs-diagnostics details > summary > span:first-child { flex: 1; }
+.avs-diagnostics details > summary > svg { flex: 0 0 auto; color: var(--diag-cyan); }
+.avs-diagnostics details[open] > summary > svg { transform: rotate(180deg); }
+.avs-diag-metrics, .avs-diag-driver-details { margin: 0; padding: 0 .85rem .5rem; }
+.avs-diag-metrics > div, .avs-diag-driver-details > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: .5rem;
+  border-top: 1px solid var(--diag-border);
+  padding: .45rem 0;
+  overflow-wrap: anywhere;
+}
+.avs-diag-metrics dt, .avs-diag-metrics dd, .avs-diag-driver-details dt, .avs-diag-driver-details dd { margin: 0; }
+.avs-diag-metrics small, .avs-diag-finding small, .avs-diag-sources small, .avs-diag-driver small {
+  display: block;
+  color: var(--diag-muted);
+  font-size: .75rem;
+  line-height: 1.35;
+}
+.avs-diag-metrics strong { font-weight: 590; }
+.avs-diag-metrics .avs-diag-unavailable { color: #c8b6f7; }
+.avs-diag-findings, .avs-diag-drivers { display: grid; gap: .55rem; }
+.avs-diag-finding > div, .avs-diag-ids, .avs-diag-message { padding: .6rem .85rem; overflow-wrap: anywhere; }
+.avs-diag-finding p { margin: 0 0 .3rem; }
+.avs-diag-tag {
+  color: var(--diag-cyan);
+  font-weight: 500;
+  font-size: .75rem;
+  flex: 0 1 auto;
+}
+.avs-diag-tag[data-problem="true"], .avs-diag-finding[data-status="warning"] .avs-diag-tag { color: #f7cf88; }
+.avs-diag-finding[data-status="critical"] .avs-diag-tag, .avs-diag-error { color: #ffacb8; }
+.avs-diag-sources ul { margin: 0; padding: .2rem 2rem; }
+.avs-diag-sources > small { padding: .45rem .85rem; }
+.avs-diag-related { margin-bottom: 1rem; }
+.avs-diag-plan-row { display: grid; gap: .2rem; padding-block: .55rem; border-bottom: 1px solid var(--diag-border); }
+.avs-diag-plan-row small { color: var(--diag-muted); }
+.avs-diag-controls button[aria-pressed="true"] { color: var(--diag-cyan); border-color: rgba(117, 223, 239, .45); }
+@media (max-width: 650px) {
+  .avs-diag-driver summary { flex-wrap: wrap; }
+  .avs-diag-driver summary > span:first-child { flex-basis: 75% !important; }
+  .avs-diag-controls label { flex-wrap: wrap; }
+}

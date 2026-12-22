@@ -3,20 +3,21 @@ import type { ProcessItem, ProcessSortKey, ProcessTargetIdentity } from "./studi
 export type ProcessTreeMode = "applications" | "ppid";
 
 export function toProcessTargetIdentity(
-  proc: Pick<ProcessItem, "pid" | "start_time" | "name" | "exe_path">
+  proc: Pick<ProcessItem, "pid" | "start_time" | "name" | "exe_path" | "creation_filetime">
 ): ProcessTargetIdentity {
   return {
     pid: proc.pid,
     start_time: proc.start_time,
     name: proc.name,
     exe_path: proc.exe_path || undefined,
+    ...(proc.creation_filetime && { creation_filetime: proc.creation_filetime }),
   };
 }
 
 export function getProcessIdentityKey(
-  proc: Pick<ProcessItem, "pid" | "start_time" | "name">
+  proc: Pick<ProcessItem, "pid" | "start_time" | "name" | "creation_filetime">
 ): string {
-  return `${proc.pid}:${proc.start_time}:${proc.name.toLowerCase()}`;
+  return `${proc.pid}:${proc.creation_filetime ?? proc.start_time}:${proc.name.toLowerCase()}`;
 }
 
 export function processAncestorKeys(processes: readonly ProcessItem[], selected: ProcessItem | null): string[] {
@@ -85,13 +86,13 @@ function compareProcessValues(a: ProcessItem, b: ProcessItem, key: ProcessSortKe
   switch (key) {
     case "name": return a.name.localeCompare(b.name, "ru");
     case "pid": return a.pid - b.pid;
-    case "cpu": return a.cpu_usage - b.cpu_usage;
+    case "cpu": return (a.cpu_usage ?? 0) - (b.cpu_usage ?? 0);
     case "memory": return a.memory_mb - b.memory_mb;
     case "disk": return a.disk_read_bytes_sec + a.disk_write_bytes_sec -
       (b.disk_read_bytes_sec + b.disk_write_bytes_sec);
     case "runtime": return (a.start_time > 0 ? a.run_time_sec : 0) - (b.start_time > 0 ? b.run_time_sec : 0);
-    case "threads": return a.thread_count - b.thread_count;
-    case "handles": return a.handle_count - b.handle_count;
+    case "threads": return (a.thread_count ?? 0) - (b.thread_count ?? 0);
+    case "handles": return (a.handle_count ?? 0) - (b.handle_count ?? 0);
     case "owner": return (a.owner ?? "").localeCompare(b.owner ?? "", "ru");
     case "description": return (a.description ?? "").localeCompare(b.description ?? "", "ru");
     case "path": return a.exe_path.localeCompare(b.exe_path, "ru");
@@ -99,21 +100,25 @@ function compareProcessValues(a: ProcessItem, b: ProcessItem, key: ProcessSortKe
   }
 }
 
-function compareIoPresence(a: ProcessItem, b: ProcessItem, key: ProcessSortKey): number {
-  return key === "disk" ? Number(b.disk_status === "ready") - Number(a.disk_status === "ready") : 0;
+function compareMetricPresence(a: ProcessItem, b: ProcessItem, key: ProcessSortKey): number {
+  if (key === "disk") return Number(b.disk_status === "ready") - Number(a.disk_status === "ready");
+  if (key === "cpu") return Number(b.cpu_usage != null) - Number(a.cpu_usage != null);
+  if (key === "threads") return Number(b.thread_count != null) - Number(a.thread_count != null);
+  if (key === "handles") return Number(b.handle_count != null) - Number(a.handle_count != null);
+  return 0;
 }
 
 export function compareProcessItems(
   a: ProcessItem, b: ProcessItem, key: ProcessSortKey, sortDesc: boolean,
 ): number {
-  const presence = compareIoPresence(a, b, key);
+  const presence = compareMetricPresence(a, b, key);
   if (presence) return presence;
   const cmp = compareProcessValues(a, b, key) || a.pid - b.pid;
   return sortDesc ? -cmp : cmp;
 }
 
 function compareNodes(a: ProcessTreeNode, b: ProcessTreeNode, key: ProcessSortKey, sortDesc: boolean): number {
-  const presence = compareIoPresence(a.process, b.process, key);
+  const presence = compareMetricPresence(a.process, b.process, key);
   if (presence) return presence;
   let cmp = compareProcessValues(a.process, b.process, key);
   if (!cmp && key === "cpu") cmp = a.subtreeCpu - b.subtreeCpu;
@@ -234,7 +239,7 @@ export function buildProcessTree(
     }
 
     const directChildCount = childNodes.length;
-    let subtreeCpu = proc.cpu_usage;
+    let subtreeCpu = proc.cpu_usage ?? 0;
     let subtreeMemoryMb = proc.memory_mb;
     let totalDescendants = 0;
     for (const child of childNodes) {

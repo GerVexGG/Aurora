@@ -1,10 +1,15 @@
+#[cfg(windows)]
+#[path = "scripts_windows.rs"]
+mod scripts_windows;
+
+use crate::bounded_process::Output as CapturedProcessResult;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(test)]
+use std::time::Instant;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -189,129 +194,6 @@ impl Drop for TempFilesGuard {
     }
 }
 
-struct CapturedProcessResult {
-    exit_code: Option<i32>,
-    timed_out: bool,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-    stdout_truncated: bool,
-    stderr_truncated: bool,
-}
-
-fn read_stream_capped<R: Read>(mut reader: R, max_bytes: usize) -> (Vec<u8>, bool) {
-    let mut buf = Vec::new();
-    let mut truncated = false;
-    let mut chunk = [0u8; 8192];
-    loop {
-        match reader.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                if buf.len() < max_bytes {
-                    let take = n.min(max_bytes - buf.len());
-                    buf.extend_from_slice(&chunk[..take]);
-                    if take < n {
-                        truncated = true;
-                    }
-                } else {
-                    truncated = true;
-                }
-            }
-            Err(_) => break,
-        }
-    }
-    (buf, truncated)
-}
-
-fn read_file_capped(path: &Path, max_bytes: usize) -> (Vec<u8>, bool) {
-    let Ok(file) = File::open(path) else {
-        return (Vec::new(), false);
-    };
-    read_stream_capped(file, max_bytes)
-}
-
-fn terminate_process_tree(pid: u32) {
-    #[cfg(target_os = "windows")]
-    if pid > 0 {
-        let mut tk = Command::new("taskkill");
-        tk.args(["/F", "/T", "/PID", &pid.to_string()]);
-        tk.creation_flags(CREATE_NO_WINDOW);
-        let _ = tk.output();
-    }
-    #[cfg(not(target_os = "windows"))]
-    let _ = pid;
-}
-
-fn run_command_with_timeout_and_limit(
-    mut cmd: Command,
-    timeout: Duration,
-    max_bytes: usize,
-    spawn_label: &str,
-) -> Result<CapturedProcessResult, String> {
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| format!("Ошибка запуска {spawn_label}: {err}"))?;
-
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-
-    let out_handle = std::thread::spawn(move || {
-        stdout_pipe
-            .map(|p| read_stream_capped(p, max_bytes))
-            .unwrap_or_else(|| (Vec::new(), false))
-    });
-    let err_handle = std::thread::spawn(move || {
-        stderr_pipe
-            .map(|p| read_stream_capped(p, max_bytes))
-            .unwrap_or_else(|| (Vec::new(), false))
-    });
-
-    let started = Instant::now();
-    let mut timed_out = false;
-    let mut exit_status = None;
-
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                exit_status = Some(status);
-                break;
-            }
-            Ok(None) => {
-                if started.elapsed() >= timeout {
-                    timed_out = true;
-                    let pid = child.id();
-                    terminate_process_tree(pid);
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("Ошибка ожидания {spawn_label}: {err}"));
-            }
-        }
-    }
-
-    let (stdout, stdout_truncated) = out_handle.join().unwrap_or_default();
-    let (stderr, stderr_truncated) = err_handle.join().unwrap_or_default();
-
-    Ok(CapturedProcessResult {
-        exit_code: if timed_out {
-            None
-        } else {
-            exit_status.and_then(|s| s.code())
-        },
-        timed_out,
-        stdout,
-        stderr,
-        stdout_truncated,
-        stderr_truncated,
-    })
-}
-
 fn prepare_script_file(
     guard: &mut TempFilesGuard,
     temp_dir: &Path,
@@ -326,33 +208,39 @@ fn prepare_script_file(
         _ => "ps1",
     };
     let file_path = guard.track(temp_dir.join(format!("{token}.{ext}")));
+    let bytes = script_file_bytes(kind, content, with_utf8_preamble)?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&file_path)
+        .map_err(|err| format!("Не удалось создать временный скрипт: {err}"))?;
+    use std::io::Write as _;
+    file.write_all(&bytes)
+        .map_err(|err| format!("Не удалось записать временный скрипт: {err}"))?;
+    Ok(file_path)
+}
+
+fn script_file_bytes(
+    kind: &str,
+    content: &str,
+    with_utf8_preamble: bool,
+) -> Result<Vec<u8>, String> {
     match kind {
         "powershell" => {
-            let mut bytes = vec![0xEF, 0xBB, 0xBF];
-            let body = if with_utf8_preamble {
-                format!(
-                    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\r\n$OutputEncoding = [System.Text.Encoding]::UTF8\r\n{}",
-                    content
-                )
-            } else {
-                content.to_string()
-            };
-            bytes.extend_from_slice(body.as_bytes());
-            fs::write(&file_path, bytes)
-                .map_err(|err| format!("Не удалось подготовить временный PS1 файл: {err}"))?;
+            let mut bytes = vec![0xef, 0xbb, 0xbf];
+            if with_utf8_preamble {
+                bytes.extend_from_slice(b"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\r\n$OutputEncoding = [System.Text.Encoding]::UTF8\r\n");
+            }
+            bytes.extend_from_slice(content.as_bytes());
+            Ok(bytes)
         }
         "cmd" => {
-            let body = format!("@chcp 65001 >nul\r\n{}", content.replace('\n', "\r\n"));
-            fs::write(&file_path, body.as_bytes())
-                .map_err(|err| format!("Не удалось подготовить временный CMD файл: {err}"))?;
+            let normalized = content.replace("\r\n", "\n").replace('\n', "\r\n");
+            Ok(format!("@chcp 65001 >nul\r\n{normalized}").into_bytes())
         }
-        "vbs" => {
-            fs::write(&file_path, content.as_bytes())
-                .map_err(|err| format!("Не удалось подготовить временный VBS файл: {err}"))?;
-        }
-        _ => return Err("Неподдерживаемый тип скрипта".to_string()),
+        "vbs" => Ok(content.as_bytes().to_vec()),
+        _ => Err("Неподдерживаемый тип скрипта".into()),
     }
-    Ok(file_path)
 }
 
 fn execute_script_content_with_limits(
@@ -369,24 +257,18 @@ fn execute_script_content_with_limits(
 
     let (mut cmd, label) = match kind {
         "powershell" => {
-            let mut c = Command::new("powershell.exe");
-            c.args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-            ])
-            .arg(&file_path);
+            let mut c = crate::windows_host::system_command("powershell.exe");
+            c.args(["-NoProfile", "-NonInteractive", "-File"])
+                .arg(&file_path);
             (c, "powershell.exe")
         }
         "cmd" => {
-            let mut c = Command::new("cmd.exe");
+            let mut c = crate::windows_host::system_command("cmd.exe");
             c.args(["/d", "/c"]).arg(&file_path);
             (c, "cmd.exe")
         }
         "vbs" => {
-            let mut c = Command::new("cscript.exe");
+            let mut c = crate::windows_host::system_command("cscript.exe");
             c.args(["//NoLogo", "//U"]).arg(&file_path);
             (c, "cscript.exe")
         }
@@ -395,7 +277,8 @@ fn execute_script_content_with_limits(
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    run_command_with_timeout_and_limit(cmd, timeout, max_output_bytes, label)
+    crate::bounded_process::run(cmd, timeout, max_output_bytes)
+        .map_err(|error| format!("{label}: {error}"))
 }
 
 fn format_captured_result(
@@ -489,6 +372,23 @@ fn to_run_result(
     }
 }
 
+fn script_run_mode(request_elevation: bool, process_elevated: bool) -> Result<bool, &'static str> {
+    if !request_elevation && process_elevated {
+        return Err(
+            "Обычный скрипт нельзя запустить из повышенного экземпляра AURORA. Откройте приложение с обычными правами.",
+        );
+    }
+    Ok(request_elevation)
+}
+
+#[test]
+fn scripts_require_the_selected_token_mode() {
+    assert_eq!(script_run_mode(false, false), Ok(false));
+    assert_eq!(script_run_mode(true, false), Ok(true));
+    assert_eq!(script_run_mode(true, true), Ok(true));
+    assert!(script_run_mode(false, true).is_err());
+}
+
 fn run_script_sync(id: &str, as_admin: bool) -> Result<ScriptRunResult, String> {
     let scripts = read_scripts_sync()?;
     let script = scripts
@@ -511,31 +411,20 @@ fn run_script_sync(id: &str, as_admin: bool) -> Result<ScriptRunResult, String> 
         return Err("Тело скрипта пусто".to_string());
     }
 
-    let temp_dir = std::env::temp_dir().join("nexus_scripts");
-    let _ = fs::create_dir_all(&temp_dir);
-    let safe_id: String = script
-        .id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .collect();
-    let token = format!(
-        "{}_{}",
-        if safe_id.is_empty() { "run" } else { &safe_id },
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
-    );
-
-    if as_admin && !crate::check_is_elevated_admin() {
-        return run_elevated_via_powershell(
-            &temp_dir,
-            &token,
-            &kind,
-            &script.content,
-            DEFAULT_SCRIPT_TIMEOUT,
-            MAX_SCRIPT_OUTPUT_BYTES,
-        );
+    #[cfg(windows)]
+    let elevated = crate::windows_host::process_token_elevation()
+        .map_err(|_| "Не удалось проверить полномочия процесса AURORA")?;
+    #[cfg(not(windows))]
+    let elevated = false;
+    let use_elevation = script_run_mode(as_admin, elevated)?;
+    let directory = tempfile::Builder::new()
+        .prefix("aurora-script-")
+        .tempdir()
+        .map_err(|err| format!("Не удалось создать временный каталог скрипта: {err}"))?;
+    let temp_dir = directory.path().to_path_buf();
+    let token = "script";
+    if use_elevation {
+        return run_elevated_script(&temp_dir, token, &kind, &script.content, !elevated);
     }
 
     let res = execute_script_content_with_limits(
@@ -549,7 +438,7 @@ fn run_script_sync(id: &str, as_admin: bool) -> Result<ScriptRunResult, String> 
     Ok(to_run_result(
         &kind,
         &res,
-        as_admin && crate::check_is_elevated_admin(),
+        false,
         DEFAULT_SCRIPT_TIMEOUT,
         MAX_SCRIPT_OUTPUT_BYTES,
     ))
@@ -581,192 +470,58 @@ fn decode_output_bytes(kind: &str, bytes: &[u8]) -> String {
         .to_string()
 }
 
-fn ps_single_quote(text: &str) -> String {
-    text.replace('\'', "''")
-}
-
-fn build_elevated_wrapper_body(
-    kind: &str,
-    script_file: &Path,
-    out_log: &Path,
-    err_log: &Path,
-    exit_code_file: &Path,
-    timeout: Duration,
-) -> String {
-    let script_sq = ps_single_quote(&script_file.display().to_string());
-    let out_sq = ps_single_quote(&out_log.display().to_string());
-    let err_sq = ps_single_quote(&err_log.display().to_string());
-    let exit_sq = ps_single_quote(&exit_code_file.display().to_string());
-    let timeout_ms = timeout.as_millis().clamp(1000, i32::MAX as u128) as i32;
-
-    let (exe_literal, args_expr) = match kind {
-        "cmd" => ("cmd.exe", format!("('/d /c \"' + '{script_sq}' + '\"')")),
-        "vbs" => (
-            "cscript.exe",
-            format!("('//NoLogo //U \"' + '{script_sq}' + '\"')"),
-        ),
-        _ => (
-            "powershell.exe",
-            format!(
-                "('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"' + '{script_sq}' + '\"')"
-            ),
-        ),
-    };
-
-    format!(
-        "$ErrorActionPreference = 'Stop'\r\n\
-         [Console]::OutputEncoding = [System.Text.Encoding]::UTF8\r\n\
-         $OutputEncoding = [System.Text.Encoding]::UTF8\r\n\
-         $__exitCode = 1\r\n\
-         $__timedOut = $false\r\n\
-         $__outFs = $null\r\n\
-         $__errFs = $null\r\n\
-         $__proc = $null\r\n\
-         try {{\r\n\
-           $__psi = New-Object System.Diagnostics.ProcessStartInfo\r\n\
-           $__psi.FileName = '{exe_literal}'\r\n\
-           $__psi.Arguments = {args_expr}\r\n\
-           $__psi.UseShellExecute = $false\r\n\
-           $__psi.CreateNoWindow = $true\r\n\
-           $__psi.RedirectStandardOutput = $true\r\n\
-           $__psi.RedirectStandardError = $true\r\n\
-           $__proc = New-Object System.Diagnostics.Process\r\n\
-           $__proc.StartInfo = $__psi\r\n\
-           [void]$__proc.Start()\r\n\
-           $__outFs = [System.IO.File]::Open('{out_sq}', [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)\r\n\
-           $__errFs = [System.IO.File]::Open('{err_sq}', [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)\r\n\
-           $__outTask = $__proc.StandardOutput.BaseStream.CopyToAsync($__outFs)\r\n\
-           $__errTask = $__proc.StandardError.BaseStream.CopyToAsync($__errFs)\r\n\
-           if (-not $__proc.WaitForExit({timeout_ms})) {{\r\n\
-             $__timedOut = $true\r\n\
-             try {{ cmd.exe /c ('taskkill /F /T /PID ' + $__proc.Id) | Out-Null }} catch {{}}\r\n\
-             try {{ $__proc.Kill() }} catch {{}}\r\n\
-             try {{ $__proc.WaitForExit(3000) | Out-Null }} catch {{}}\r\n\
-             $__exitCode = 124\r\n\
-           }} else {{\r\n\
-             $__proc.WaitForExit()\r\n\
-             $__exitCode = [int]$__proc.ExitCode\r\n\
-           }}\r\n\
-           try {{ $__outTask.Wait(3000) | Out-Null }} catch {{}}\r\n\
-           try {{ $__errTask.Wait(3000) | Out-Null }} catch {{}}\r\n\
-         }} catch {{\r\n\
-           try {{ [System.IO.File]::AppendAllText('{err_sq}', ($_ | Out-String), [System.Text.Encoding]::UTF8) }} catch {{}}\r\n\
-           $__exitCode = 1\r\n\
-         }} finally {{\r\n\
-           if ($null -ne $__outFs) {{ try {{ $__outFs.Dispose() }} catch {{}} }}\r\n\
-           if ($null -ne $__errFs) {{ try {{ $__errFs.Dispose() }} catch {{}} }}\r\n\
-           if ($null -ne $__proc) {{ try {{ $__proc.Dispose() }} catch {{}} }}\r\n\
-           $__marker = if ($__timedOut) {{ 'TIMEOUT' }} else {{ [string]$__exitCode }}\r\n\
-           try {{ [System.IO.File]::WriteAllText('{exit_sq}', $__marker, [System.Text.Encoding]::ASCII) }} catch {{}}\r\n\
-         }}\r\n\
-         exit $__exitCode\r\n"
-    )
-}
-
-fn run_elevated_via_powershell(
-    temp_dir: &PathBuf,
+fn run_elevated_script(
+    temp_dir: &Path,
     token: &str,
     kind: &str,
     content: &str,
-    timeout: Duration,
-    max_output_bytes: usize,
+    request_uac: bool,
 ) -> Result<ScriptRunResult, String> {
-    let _ = fs::create_dir_all(temp_dir);
-    let mut guard = TempFilesGuard::new();
-
-    let out_log = guard.track(temp_dir.join(format!("{token}_out.log")));
-    let err_log = guard.track(temp_dir.join(format!("{token}_err.log")));
-    let exit_code_file = guard.track(temp_dir.join(format!("{token}_exit.code")));
-    let script_file = prepare_script_file(&mut guard, temp_dir, token, kind, content, true)?;
-
-    let wrapper_ps1 = guard.track(temp_dir.join(format!("{token}_elevated_wrapper.ps1")));
-    let wrapper_body = build_elevated_wrapper_body(
-        kind,
-        &script_file,
-        &out_log,
-        &err_log,
-        &exit_code_file,
-        timeout,
-    );
-
-    let mut wrapper_bytes = vec![0xEF, 0xBB, 0xBF];
-    wrapper_bytes.extend_from_slice(wrapper_body.as_bytes());
-    fs::write(&wrapper_ps1, wrapper_bytes).map_err(|e| e.to_string())?;
-
-    let launch_cmd = format!(
-        "$p = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File','{}' -Verb RunAs -Wait -PassThru; if ($null -ne $p) {{ exit $p.ExitCode }}",
-        ps_single_quote(&wrapper_ps1.display().to_string())
-    );
-
-    let mut cmd = Command::new("powershell.exe");
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-        &launch_cmd,
-    ]);
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
-    // Внешний таймаут slightly > внутреннего (даёт wrapper время завершить дочернее дерево и записать exit.code)
-    let launcher_timeout = timeout.saturating_add(Duration::from_secs(30));
-    let launcher_res = run_command_with_timeout_and_limit(
-        cmd,
-        launcher_timeout,
-        max_output_bytes,
-        "UAC PowerShell",
-    )
-    .map_err(|e| format!("Не удалось запросить права Администратора (UAC): {e}"))?;
-
-    let exit_marker = fs::read_to_string(&exit_code_file).unwrap_or_default();
-    let exit_trimmed = exit_marker.trim();
-    let (stdout, stdout_truncated) = read_file_capped(&out_log, max_output_bytes);
-    let (stderr, stderr_truncated) = read_file_capped(&err_log, max_output_bytes);
-
-    if exit_trimmed.is_empty()
-        && launcher_res.exit_code != Some(0)
-        && stdout.is_empty()
-        && stderr.is_empty()
+    #[cfg(windows)]
     {
-        if launcher_res.timed_out {
-            return Err(
-                "Превышено время ожидания запуска с правами Администратора (UAC).".to_string(),
-            );
-        }
-        let msg = decode_output_bytes("powershell", &launcher_res.stderr);
-        let msg_trimmed = msg.trim();
-        return Err(if msg_trimmed.is_empty() {
-            "Запуск от имени Администратора был отменён в окне UAC.".to_string()
-        } else {
-            msg_trimmed.to_string()
-        });
+        use sha2::{Digest, Sha256};
+        let mut guard = TempFilesGuard::new();
+        let script_file = prepare_script_file(&mut guard, temp_dir, token, kind, content, true)?;
+        let _parents = crate::cleanup_fs::pin_root(temp_dir)
+            .map_err(|err| format!("Не удалось защитить каталог подготовки скрипта: {err}"))?;
+        let _immutable = {
+            use std::os::windows::fs::OpenOptionsExt;
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .custom_flags(0x0020_0000)
+                .open(&script_file)
+                .map_err(|err| format!("Не удалось защитить исходник скрипта: {err}"))?;
+            let meta = file.metadata().map_err(|err| err.to_string())?;
+            if !meta.is_file() || crate::metadata_is_reparse(&meta) {
+                return Err("Исходник скрипта не является обычным файлом".into());
+            }
+            file
+        };
+        let bytes = script_file_bytes(kind, content, true)?;
+        let hash = format!("{:X}", Sha256::digest(&bytes));
+        let result = scripts_windows::run(
+            &script_file,
+            &hash,
+            bytes.len(),
+            kind,
+            DEFAULT_SCRIPT_TIMEOUT,
+            MAX_SCRIPT_OUTPUT_BYTES,
+            request_uac,
+        )?;
+        Ok(to_run_result(
+            kind,
+            &result,
+            true,
+            DEFAULT_SCRIPT_TIMEOUT,
+            MAX_SCRIPT_OUTPUT_BYTES,
+        ))
     }
-
-    let inner_timed_out = exit_trimmed.eq_ignore_ascii_case("TIMEOUT") || launcher_res.timed_out;
-    let inner_exit_code = if inner_timed_out {
-        None
-    } else {
-        exit_trimmed.parse::<i32>().ok()
-    };
-
-    let captured = CapturedProcessResult {
-        exit_code: inner_exit_code,
-        timed_out: inner_timed_out,
-        stdout,
-        stderr,
-        stdout_truncated,
-        stderr_truncated,
-    };
-
-    Ok(to_run_result(
-        kind,
-        &captured,
-        true,
-        timeout,
-        max_output_bytes,
-    ))
+    #[cfg(not(windows))]
+    {
+        let _ = (temp_dir, token, kind, content, request_uac);
+        Err("Запуск с повышением прав поддерживается только в Windows".into())
+    }
 }
 
 #[tauri::command]
@@ -976,62 +731,27 @@ mod tests {
     }
 
     #[test]
-    fn elevated_wrapper_records_exit_code_marker_and_cleans_up() {
-        let mut guard = TempFilesGuard::new();
-        let dir = test_temp_dir("wrapper");
-        fs::create_dir_all(&dir).unwrap();
-        let script = guard.track(dir.join("inner.cmd"));
-        let out_log = guard.track(dir.join("inner_out.log"));
-        let err_log = guard.track(dir.join("inner_err.log"));
-        let exit_code_file = guard.track(dir.join("inner_exit.code"));
-        fs::write(
-            &script,
-            b"@echo off\r\necho elevated_check\r\nexit /b 7\r\n",
-        )
-        .unwrap();
+    #[cfg(windows)]
+    fn encoded_script_launcher_rejects_mismatched_bytes_without_elevation() {
+        use sha2::{Digest, Sha256};
 
-        let wrapper_body = build_elevated_wrapper_body(
+        let fixture = tempfile::tempdir().unwrap();
+        let script = fixture.path().join("harmless.cmd");
+        let expected = b"@echo a";
+        fs::write(&script, b"@echo b").unwrap();
+        let hash = format!("{:X}", Sha256::digest(expected));
+        let result = scripts_windows::run(
+            &script,
+            &hash,
+            expected.len(),
             "cmd",
-            &script,
-            &out_log,
-            &err_log,
-            &exit_code_file,
             Duration::from_secs(10),
-        );
-        let wrapper_ps1 = guard.track(dir.join("wrap.ps1"));
-        fs::write(&wrapper_ps1, wrapper_body.as_bytes()).unwrap();
-
-        let mut cmd = Command::new("powershell.exe");
-        cmd.args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-        ])
-        .arg(&wrapper_ps1);
-        #[cfg(target_os = "windows")]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-
-        let launcher = run_command_with_timeout_and_limit(
-            cmd,
-            Duration::from_secs(15),
-            MAX_SCRIPT_OUTPUT_BYTES,
-            "wrapper test",
+            64 * 1024,
+            false,
         )
-        .expect("wrapper executes");
-        assert_eq!(launcher.exit_code, Some(7));
-        let marker = fs::read_to_string(&exit_code_file).expect("exit code file written");
-        assert_eq!(marker.trim(), "7");
-        let out_text = fs::read_to_string(&out_log).unwrap_or_default();
-        assert!(out_text.contains("elevated_check"));
-
-        drop(guard);
-        assert!(!script.exists());
-        assert!(!out_log.exists());
-        assert!(!err_log.exists());
-        assert!(!exit_code_file.exists());
-        assert!(!wrapper_ps1.exists());
-        let _ = fs::remove_dir_all(&dir);
+        .expect("encoded launcher returns a verified pipe response");
+        assert_eq!(result.exit_code, Some(1));
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("The script changed"));
     }
 }

@@ -1,0 +1,2053 @@
+{
+  "phase": "08B.1",
+  "branch": "feat/aurora-2.1",
+  "head": "9c7c653ae678d48eb4ede605d1099836b35fe318",
+  "checkpoint": {
+    "auditFilesVerified": 274,
+    "backupFilesVerified": 418,
+    "manifest": "C:/Users/q5947/Desktop/Nexus/aurora-phase08b1-prechange-2026-12-04-73a91b67c3e7/manifest.json"
+  },
+  "counts": {
+    "Fixed in Code — Native Verification Pending": 9,
+    "Mitigated": 1
+  },
+  "verification": {
+    "frontendPassed": 68,
+    "targetedRustPassed": 14,
+    "rustTestsCompile": "Passed",
+    "typescript": "Passed",
+    "frontendProductionBuild": "Passed",
+    "cargoFmt": "Passed",
+    "clippy": "Passed with warnings",
+    "nativeWebView2": "Pending"
+  },
+  "findings": [
+    {
+      "id": "A08-IPC-001",
+      "priority": "P2",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/tauri.conf.json",
+          "line": 46
+        },
+        {
+          "path": "src-tauri/permissions/window-roles.toml",
+          "line": 181
+        },
+        {
+          "path": "src-tauri/capabilities/default.json",
+          "line": 8
+        },
+        {
+          "path": "src-tauri/capabilities/tray.json",
+          "line": 8
+        },
+        {
+          "path": "src-tauri/src/lib.rs",
+          "line": 4662
+        },
+        {
+          "path": "src/components/TrayHud.tsx",
+          "line": 54
+        },
+        {
+          "path": "tests/systemSafetyPolicy.test.ts",
+          "line": 7
+        }
+      ],
+      "summary": "Раздельные capability и явные списки команд. Скрытие трея ограничено его собственным окном.",
+      "regressionTest": "Матрица Tauri и контракты команд",
+      "verification": "Целевая проверка пройдена на итоговом коде. Node test.",
+      "residualRisk": "Нативная проверка доступа WebView2 main/tray, восстановления окна и событий.",
+      "nativeVerification": "Нативная проверка доступа WebView2 main/tray, восстановления окна и событий.",
+      "releaseBlocker": "Нативный сценарий остаётся открытым."
+    },
+    {
+      "id": "A08-SYS-003",
+      "priority": "P1",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/scripts.rs",
+          "line": 375
+        },
+        {
+          "path": "src-tauri/src/windows_host.rs",
+          "line": 80
+        }
+      ],
+      "summary": "Обычный запуск отклоняется при повышенном или неизвестном токене AURORA. Выбранный повышенный режим проходит отдельный существующий путь.",
+      "regressionTest": "scripts_require_the_selected_token_mode",
+      "verification": "Целевая проверка пройдена на итоговом коде. Rust test.",
+      "residualRisk": "Матрица токенов Windows и штатного отказа UAC на безопасных фикстурах.",
+      "nativeVerification": "Матрица токенов Windows и штатного отказа UAC на безопасных фикстурах.",
+      "releaseBlocker": "Нативный сценарий остаётся открытым."
+    },
+    {
+      "id": "A08-SYS-007",
+      "priority": "P2",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/scripts.rs",
+          "line": 246
+        },
+        {
+          "path": "src-tauri/src/scripts_elevated.ps1",
+          "line": 68
+        },
+        {
+          "path": "tests/systemSafetyPolicy.test.ts",
+          "line": 39
+        }
+      ],
+      "summary": "Обычный и повышенный запуск PowerShell используют действующую политику Windows.",
+      "regressionTest": "Проверка флагов трёх путей запуска",
+      "verification": "Целевая проверка пройдена на итоговом коде. Node test.",
+      "residualRisk": "Реальное сообщение о запрете в окружении с активной политикой Windows.",
+      "nativeVerification": "Реальное сообщение о запрете в окружении с активной политикой Windows.",
+      "releaseBlocker": "Нативный сценарий остаётся открытым."
+    },
+    {
+      "id": "A08-SYS-008",
+      "priority": "P2",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/bounded_process.rs",
+          "line": 38
+        },
+        {
+          "path": "src-tauri/src/scripts.rs",
+          "line": 280
+        }
+      ],
+      "summary": "Предельный срок процесса и отдельное окно чтения после выхода. Job Object завершает присоединённые процессы. Неполный результат отмечается.",
+      "regressionTest": "output_cap_and_unclosed_pipe_report_partial_output",
+      "verification": "Целевая проверка пройдена на итоговом коде. Rust test.",
+      "residualRisk": "Нативно подтвердить вложенные процессы, завершение вне Job при сбое присоединения, явные ограничения совместимости Job и пайпов.",
+      "nativeVerification": "Нативно подтвердить вложенные процессы, завершение вне Job при сбое присоединения, явные ограничения совместимости Job и пайпов.",
+      "releaseBlocker": "Нативный сценарий остаётся открытым."
+    },
+    {
+      "id": "A08-HW-001",
+      "priority": "P1",
+      "status": "Mitigated",
+      "changes": [
+        {
+          "path": "src-tauri/src/lib.rs",
+          "line": 4594
+        },
+        {
+          "path": "src-tauri/src/lib.rs",
+          "line": 851
+        },
+        {
+          "path": "src-tauri/src/windows_host.rs",
+          "line": 80
+        }
+      ],
+      "summary": "Встроенное повышение AURORA отключено для currentUser-поставки с неподтверждённым происхождением. Sidecar блокируется в повышенном экземпляре и при неизвестном токене.",
+      "regressionTest": "hwmon_denies_elevated_and_unknown_tokens",
+      "verification": "Целевая проверка пройдена на итоговом коде. Rust test.",
+      "residualRisk": "Проверить штатный Sidecar с обычным токеном, PawnIO AccessDenied и NVMe Composite. Повышенный режим требует доказуемых подписей, доверия к библиотекам и ACL всего пакета.",
+      "nativeVerification": "Проверить штатный Sidecar с обычным токеном, PawnIO AccessDenied и NVMe Composite. Повышенный режим требует доказуемых подписей, доверия к библиотекам и ACL всего пакета.",
+      "releaseBlocker": "Повышенный режим ограничен; приёмка обычного Sidecar открыта."
+    },
+    {
+      "id": "A08-SYS-004",
+      "priority": "P1",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/power_manager.rs",
+          "line": 319
+        },
+        {
+          "path": "src-tauri/src/power_manager.rs",
+          "line": 592
+        },
+        {
+          "path": "src/hooks/usePowerTimer.ts",
+          "line": 49
+        }
+      ],
+      "summary": "Время определяет счётчик, а владение — подтверждённый процесс. Worker и отмена согласуют передачу действия под общей блокировкой.",
+      "regressionTest": "power_timer_keeps_ownership_across_clock_jumps_and_instances плюс проверка завершённого таймера",
+      "verification": "Целевая проверка пройдена на итоговом коде. Rust test.",
+      "residualRisk": "Подтвердить совместимость дескрипторов блокировки и IPC PowerShell на безвредном worker, включая границу срабатывания.",
+      "nativeVerification": "Подтвердить совместимость дескрипторов блокировки и IPC PowerShell на безвредном worker, включая границу срабатывания.",
+      "releaseBlocker": "Нативный сценарий остаётся открытым."
+    },
+    {
+      "id": "A08-SYS-009",
+      "priority": "P1",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/power_manager.rs",
+          "line": 524
+        },
+        {
+          "path": "src-tauri/src/power_manager.rs",
+          "line": 619
+        },
+        {
+          "path": "src-tauri/src/power_manager.rs",
+          "line": 904
+        }
+      ],
+      "summary": "Межпроцессная блокировка, перечитывание состояния, атомарная запись до активации worker и сохранение доказательства при ошибке отмены.",
+      "regressionTest": "power_timer_never_arms_when_publication_fails, конкурентная блокировка и lifecycle",
+      "verification": "Целевая проверка пройдена на итоговом коде. Rust test.",
+      "residualRisk": "Проверить отдельные процессы Windows и восстановление после аварии. Смешанный запуск прежней версии не участвовал в тесте.",
+      "nativeVerification": "Проверить отдельные процессы Windows и восстановление после аварии. Смешанный запуск прежней версии не участвовал в тесте.",
+      "releaseBlocker": "Нативный сценарий остаётся открытым."
+    },
+    {
+      "id": "A08-NET-010",
+      "priority": "P1",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/network_journal.rs",
+          "line": 38
+        },
+        {
+          "path": "src-tauri/src/net_optimizer.rs",
+          "line": 144
+        },
+        {
+          "path": "src-tauri/src/net_optimizer.rs",
+          "line": 1080
+        }
+      ],
+      "summary": "Резервные копии из APPDATA не читаются. Защищённый журнал v2 проверяет ACL, строго допустимые поля, GUID/PnP/MAC и ожидаемое состояние сети.",
+      "regressionTest": "network_optimizer_rejects_legacy_and_conflict_before_mutation и network_journal_acl_rejects_untrusted_mutation_permissions",
+      "verification": "Целевая проверка пройдена на итоговом коде. Rust test.",
+      "residualRisk": "Проверить фактические ACL системного журнала, особенности физических драйверов и управляемых политик на изолированном стенде.",
+      "nativeVerification": "Проверить фактические ACL системного журнала, особенности физических драйверов и управляемых политик на изолированном стенде.",
+      "releaseBlocker": "Нативный сценарий остаётся открытым."
+    },
+    {
+      "id": "A08-NET-011",
+      "priority": "P2",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/network_journal.rs",
+          "line": 142
+        },
+        {
+          "path": "src-tauri/src/net_optimizer.rs",
+          "line": 615
+        }
+      ],
+      "summary": "Запись системного журнала выполняется одной проверяемой транзакцией без запасной записи. При закрытии частичного результата закрепляется только подтверждённое состояние.",
+      "regressionTest": "network_optimizer_failed_save_preserves_previous_journal",
+      "verification": "Целевая проверка пройдена на итоговом коде. Rust test.",
+      "residualRisk": "Подтвердить KTM на чистой Windows и реакцию на сбой коммита с ранее сохранённым журналом.",
+      "nativeVerification": "Подтвердить KTM на чистой Windows и реакцию на сбой коммита с ранее сохранённым журналом.",
+      "releaseBlocker": "Нативный сценарий остаётся открытым."
+    },
+    {
+      "id": "A08-NET-012",
+      "priority": "P2",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/bounded_process.rs",
+          "line": 38
+        },
+        {
+          "path": "src-tauri/src/net_optimizer.rs",
+          "line": 285
+        },
+        {
+          "path": "src-tauri/src/net_optimizer.rs",
+          "line": 303
+        }
+      ],
+      "summary": "PowerShell получает предел 20 секунд и 1 МиБ на поток. Таймаут, усечённый ответ и ненулевой код считаются отказом.",
+      "regressionTest": "network_optimizer_rejects_timeout_and_incomplete_output",
+      "verification": "Целевая проверка пройдена на итоговом коде. Rust test.",
+      "residualRisk": "Проверить нативное завершение PowerShell, включая неподтверждённую запись и частичный вывод.",
+      "nativeVerification": "Проверить нативное завершение PowerShell, включая неподтверждённую запись и частичный вывод.",
+      "releaseBlocker": "Нативный сценарий остаётся открытым."
+    },
+    {
+      "id": "A08-STO-001",
+      "phase": "08B.2",
+      "priority": "P1",
+      "status": "Mitigated",
+      "changes": [
+        {
+          "path": "src-tauri/src/archive.rs",
+          "line": 911
+        },
+        {
+          "path": "src-tauri/src/verified_output.rs",
+          "line": 102
+        },
+        {
+          "path": "src/components/modals/ArchiveCreatorModal.tsx"
+        }
+      ],
+      "summary": "ZIP публикуется атомарным переименованием открытого файла, занятый путь сохраняется.",
+      "regressionTest": "archive_refuses_existing_target_after_compression",
+      "verification": "Целевые локальные регрессии прошли в итоговом прогоне.",
+      "residualRisk": "Замена по подтверждению остаётся ограниченной. Код не заявляет возможность атомарной условной замены именно подтверждённого файла.",
+      "nativeVerification": "Замена по подтверждению остаётся ограниченной. Код не заявляет возможность атомарной условной замены именно подтверждённого файла.",
+      "releaseBlocker": "Опасный режим ограничен. Нативная приёмка открыта."
+    },
+    {
+      "id": "A08-STO-002",
+      "phase": "08B.2",
+      "priority": "P1",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/archive.rs",
+          "line": 288
+        },
+        {
+          "path": "src-tauri/src/cleanup_fs/plan.rs"
+        },
+        {
+          "path": "src/components/modals/ArchiveCreatorModal.tsx"
+        }
+      ],
+      "summary": "Корень подтверждается при выборе, фактически открытые каталог и файл сверяются с цепочкой идентичности и снимком перед чтением.",
+      "regressionTest": "archive_rejects_changed_selection_and_bounded_walk_reports_partial",
+      "verification": "Целевые локальные регрессии прошли в итоговом прогоне.",
+      "residualRisk": "Нативная приёмка съёмных носителей, поддерживаемых файловых систем и длительного обхода.",
+      "nativeVerification": "Нативная приёмка съёмных носителей, поддерживаемых файловых систем и длительного обхода.",
+      "releaseBlocker": "Нативная приёмка открыта."
+    },
+    {
+      "id": "A08-STO-003",
+      "phase": "08B.2",
+      "priority": "P2",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/archive.rs",
+          "line": 312
+        },
+        {
+          "path": "src/components/modals/ArchiveCreatorModal.tsx"
+        }
+      ],
+      "summary": "Предварительный обход ограничен одним заданием, временем, числом корней и записей, глубиной и бюджетом плана. UI показывает неполное покрытие и отмену.",
+      "regressionTest": "archive_rejects_changed_selection_and_bounded_walk_reports_partial и zip_prechecks_limits_and_cancels_during_directory_traversal",
+      "verification": "Целевые локальные регрессии прошли в итоговом прогоне.",
+      "residualRisk": "Таймер проверяется между операциями I/O. Нативно проверить отказ драйвера и поведение диалога.",
+      "nativeVerification": "Таймер проверяется между операциями I/O. Нативно проверить отказ драйвера и поведение диалога.",
+      "releaseBlocker": "Нативная приёмка открыта."
+    },
+    {
+      "id": "A08-STO-004",
+      "phase": "08B.2",
+      "priority": "P2",
+      "status": "Mitigated",
+      "changes": [
+        {
+          "path": "src-tauri/src/archive.rs",
+          "line": 95
+        },
+        {
+          "path": "src-tauri/src/aurora_core/contracts.rs"
+        },
+        {
+          "path": "src/components/modals/ArchiveCreatorModal.tsx"
+        }
+      ],
+      "summary": "Запрос RAR проходит Core с результатом Unsupported. Внешний архиватор ограничен до проверяемого выбора источников и границы публикации.",
+      "regressionTest": "archive_rar_restriction_has_a_core_operation_kind",
+      "verification": "Целевые локальные регрессии прошли в итоговом прогоне.",
+      "residualRisk": "RAR закрыт для текущей поставки. Фактический сценарий создания и отмены не входит в реализованный путь.",
+      "nativeVerification": "RAR закрыт для текущей поставки. Фактический сценарий создания и отмены не входит в реализованный путь.",
+      "releaseBlocker": "Опасный режим ограничен. Нативная приёмка открыта."
+    },
+    {
+      "id": "A08-NET-001",
+      "phase": "08B.2",
+      "priority": "P1",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/drop_server.rs",
+          "line": 797
+        }
+      ],
+      "summary": "Каждая часть резервирует слот и реальные байты. Публикация сразу переводит ровно этот резерв в счётчики. Неполный запрос возвращает HTTP 409 с количеством сохранённых файлов.",
+      "regressionTest": "drop_quota_accounts_published_parts_and_releases_unused_capacity и drop_cancelled_reservations_release_the_exact_amount, drop_multipart_reply_reports_partial_after_one_published_file",
+      "verification": "Целевые локальные регрессии прошли в итоговом прогоне.",
+      "residualRisk": "Проверить поведение нескольких поддерживаемых мобильных клиентов в чистом сеансе.",
+      "nativeVerification": "Проверить поведение нескольких поддерживаемых мобильных клиентов в чистом сеансе.",
+      "releaseBlocker": "Нативная приёмка открыта."
+    },
+    {
+      "id": "A08-NET-002",
+      "phase": "08B.2",
+      "priority": "P1",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/drop_server.rs",
+          "line": 852
+        },
+        {
+          "path": "src-tauri/src/verified_output.rs",
+          "line": 71
+        }
+      ],
+      "summary": "Каталог закреплён на сеанс. Временный файл создаётся эксклюзивно, публикуется по открытому дескриптору без перезаписи, очистка выполняется по тому же дескриптору.",
+      "regressionTest": "publication_conflict_preserves_existing_object_and_removes_only_staging и проверка дублирующихся имён",
+      "verification": "Целевые локальные регрессии прошли в итоговом прогоне.",
+      "residualRisk": "Нужна матрица локальных файловых систем Windows, отказов носителя и UI сохранения.",
+      "nativeVerification": "Нужна матрица локальных файловых систем Windows, отказов носителя и UI сохранения.",
+      "releaseBlocker": "Нативная приёмка открыта."
+    },
+    {
+      "id": "A08-NET-003",
+      "phase": "08B.2",
+      "priority": "P1",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/drop_server.rs",
+          "line": 1062
+        },
+        {
+          "path": "src/components/modules/DropModule.tsx"
+        },
+        {
+          "path": "src/components/toolbox/shared.tsx"
+        },
+        {
+          "path": "src-tauri/src/toolbox.rs"
+        }
+      ],
+      "summary": "Принятый текст хранится в памяти текущего сеанса, до 40 сообщений и 512 КиБ. Копирование и сохранение запускаются получателем.",
+      "regressionTest": "drop_text_memory_is_bounded_and_legacy_file_untouched и UI-политика Drop",
+      "verification": "Целевые локальные регрессии прошли в итоговом прогоне.",
+      "residualRisk": "Нативно проверить clipboard и диалоги WebView2. Существующие messages.txt остаются на диске.",
+      "nativeVerification": "Нативно проверить clipboard и диалоги WebView2. Существующие messages.txt остаются на диске.",
+      "releaseBlocker": "Нативная приёмка открыта."
+    },
+    {
+      "id": "A08-NET-004",
+      "phase": "08B.2",
+      "priority": "P2",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/drop_server.rs",
+          "line": 1284
+        }
+      ],
+      "summary": "Строгий разбор UTF-8 и заголовков, безопасные операции с префиксами, проверка HTTP-фрейминга без ослабления авторизации.",
+      "regressionTest": "drop_headers_validate_utf8_and_reject_ambiguous_framing",
+      "verification": "Целевые локальные регрессии прошли в итоговом прогоне.",
+      "residualRisk": "Проверить допустимые запросы нескольких браузеров и нативный отказ парсера.",
+      "nativeVerification": "Проверить допустимые запросы нескольких браузеров и нативный отказ парсера.",
+      "releaseBlocker": "Нативная приёмка открыта."
+    },
+    {
+      "id": "A08-NET-005",
+      "phase": "08B.2",
+      "priority": "P2",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/drop_server.rs",
+          "line": 1228
+        }
+      ],
+      "summary": "120 секунд на передачу, 10 секунд простоя тела и проверка дедлайна перед публикацией. Остановка закрывает сокеты и освобождает резерв.",
+      "regressionTest": "drop_absolute_deadline_applies_even_when_transport_delivers_bytes",
+      "verification": "Целевые локальные регрессии прошли в итоговом прогоне.",
+      "residualRisk": "Синхронное дисковое I/O может вернуть управление позже дедлайна. Нужен тест остановки на чистом стенде.",
+      "nativeVerification": "Синхронное дисковое I/O может вернуть управление позже дедлайна. Нужен тест остановки на чистом стенде.",
+      "releaseBlocker": "Нативная приёмка открыта."
+    },
+    {
+      "id": "A08-NET-008",
+      "phase": "08B.2",
+      "priority": "P3",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/drop_server.rs",
+          "line": 1276
+        }
+      ],
+      "summary": "Положение разделителя проверяется относительно лимита заголовка, границы multipart проверяют суффикс и добываются из ограниченного заголовка.",
+      "regressionTest": "drop_multipart_header_limit_checks_delimiter_offset",
+      "verification": "Целевые локальные регрессии прошли в итоговом прогоне.",
+      "residualRisk": "Нужна нативная проверка различных границ чтения и браузерных FormData.",
+      "nativeVerification": "Нужна нативная проверка различных границ чтения и браузерных FormData.",
+      "releaseBlocker": "Нативная приёмка открыта."
+    },
+    {
+      "id": "A08-NET-009",
+      "phase": "08B.2",
+      "priority": "P1",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/lib.rs",
+          "line": 4719
+        },
+        {
+          "path": "src-tauri/permissions/window-roles.toml"
+        },
+        {
+          "path": "src/components/TrayHud.tsx"
+        },
+        {
+          "path": "src/components/modules/DashboardModule.tsx"
+        }
+      ],
+      "summary": "Общие метрики и tray локальные. ICMP и TCP доступны через выключенный по умолчанию переключатель Dashboard, сервер ограничивает частоту и аннулирует устаревший замер.",
+      "regressionTest": "route_probe_consent_and_rate_limit_gate_mock_transport и тест UI opt-in",
+      "verification": "Целевые локальные регрессии прошли в итоговом прогоне.",
+      "residualRisk": "Проверить трафик в чистом WebView2. Уже выполняющийся системный запрос завершается в рамках короткого таймаута.",
+      "nativeVerification": "Проверить трафик в чистом WebView2. Уже выполняющийся системный запрос завершается в рамках короткого таймаута.",
+      "releaseBlocker": "Нативная приёмка открыта."
+    },
+    {
+      "id": "A08-COR-002",
+      "phase": "08B.2",
+      "priority": "P2",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/verified_output.rs"
+        },
+        {
+          "path": "src-tauri/src/aurora_core/reports.rs",
+          "line": 241
+        },
+        {
+          "path": "src-tauri/src/aurora_core/mod.rs"
+        },
+        {
+          "path": "src-tauri/src/aurora_core/contracts.rs"
+        },
+        {
+          "path": "src/components/modules/HistoryModule.tsx"
+        },
+        {
+          "path": "src-tauri/src/toolbox.rs"
+        }
+      ],
+      "summary": "Общие форматы экспорта публикуются по дескриптору в закреплённом локальном каталоге. Автоэкспорт привязан к идентичности выбранной папки. Сохранены лимиты и редактирование данных.",
+      "regressionTest": "automatic_reports_are_filtered_redacted_and_bounded, report_formats_do_not_overwrite_without_confirmation",
+      "verification": "Целевые локальные регрессии прошли в итоговом прогоне.",
+      "residualRisk": "Старую папку автоэкспорта нужно подтвердить в настройках. Вручную выбрать другой каталог при занятом имени. Открыты нативные диалоги.",
+      "nativeVerification": "Старую папку автоэкспорта нужно подтвердить в настройках. Вручную выбрать другой каталог при занятом имени. Открыты нативные диалоги.",
+      "releaseBlocker": "Нативная приёмка открыта."
+    },
+    {
+      "id": "A08-CLN-001",
+      "phase": "08B.2",
+      "priority": "P2",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/cleanup_center/mod.rs",
+          "line": 385
+        },
+        {
+          "path": "src-tauri/src/cleanup_fs/plan.rs"
+        },
+        {
+          "path": "src-tauri/src/storage_intelligence/file_commands.rs"
+        },
+        {
+          "path": "src/components/modules/CleanupObjects.tsx"
+        }
+      ],
+      "summary": "Ключ инспектора связан с действующим снимком и переоткрывает подтверждённый объект с удержанием дескрипторов во время чтения и экспорта.",
+      "regressionTest": "cleanup_inspector_refuses_replaced_object",
+      "verification": "Целевые локальные регрессии прошли в итоговом прогоне.",
+      "residualRisk": "Нужна приёмка устаревшего снимка через WebView2. Удаление по-прежнему имеет самостоятельную проверку.",
+      "nativeVerification": "Нужна приёмка устаревшего снимка через WebView2. Удаление по-прежнему имеет самостоятельную проверку.",
+      "releaseBlocker": "Нативная приёмка открыта."
+    },
+    {
+      "id": "A08-HW-002",
+      "phase": "08B.3",
+      "priority": "P1",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/lib.rs"
+        },
+        {
+          "path": "src-tauri/src/telemetry.rs"
+        },
+        {
+          "path": "src-tauri/src/process_intelligence/mod.rs"
+        },
+        {
+          "path": "src-tauri/src/system_diagnostics/sensors.rs"
+        },
+        {
+          "path": "src/hooks/useNexusController.tsx"
+        }
+      ],
+      "rootCause": "автостарт сбрасывает last_sample_at для нового поколения, сохраняя содержимое hw_telemetry.",
+      "sourceEvidence": {
+        "path": "docs/audit/work-network-hardware.md",
+        "line": 120
+      },
+      "summary": "Текущие IPC, диагностика и History проверяют поколение и возраст измерения. Ответ несовпавшего поколения не применяется.",
+      "regressionTest": "hwmon_generation_rejects_old_cache_replay_and_closed_stream; hardware_export_distinguishes_missing_cpu_from_measured_zero",
+      "verification": "Целевая локальная регрессия прошла в итоговом прогоне.",
+      "residualRisk": "Нативный автоперезапуск актуальной пары Sidecar и WebView2. Подтвердить первое новое показание, предупреждения и пустой промежуток истории.",
+      "nativeVerification": "Нативный автоперезапуск актуальной пары Sidecar и WebView2. Подтвердить первое новое показание, предупреждения и пустой промежуток истории.",
+      "originalReleaseGate": "required",
+      "releaseBlocker": "Обязательная нативная приёмка открыта."
+    },
+    {
+      "id": "A08-HW-003",
+      "phase": "08B.3",
+      "priority": "P2",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/lib.rs"
+        },
+        {
+          "path": "src-tauri/src/hwmon_protocol.rs"
+        },
+        {
+          "path": "hwmon-sidecar/Program.cs"
+        }
+      ],
+      "rootCause": "BufRead::lines буферизует целую строку обоих потоков; лимиты длины строки и списков в приложении отсутствуют.",
+      "sourceEvidence": {
+        "path": "docs/audit/work-network-hardware.md",
+        "line": 128
+      },
+      "summary": "Протокол v1, возрастающие номер и время кадра, ограничения буферов и коллекций, отказ при обрыве или старом кадре.",
+      "regressionTest": "accepts_boundary_and_rejects_oversize_and_truncation; hwmon_accepts_partial_snapshots_but_requires_a_valid_handshake",
+      "verification": "Целевая локальная регрессия прошла в итоговом прогоне.",
+      "residualRisk": "Проверить пару с текущим и несовместимым Sidecar и проверить нативную реакцию watchdog на обрыв.",
+      "nativeVerification": "Проверить пару с текущим и несовместимым Sidecar и проверить нативную реакцию watchdog на обрыв.",
+      "originalReleaseGate": "not-required",
+      "releaseBlocker": "Самостоятельный обязательный блокер не выделен. Нативная приёмка открыта."
+    },
+    {
+      "id": "A08-HW-004",
+      "phase": "08B.3",
+      "priority": "P2",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "hwmon-sidecar/Program.cs"
+        },
+        {
+          "path": "src-tauri/src/system_diagnostics/sensors.rs"
+        },
+        {
+          "path": "src/components/modules/HardwareModule.tsx"
+        },
+        {
+          "path": "src/components/modules/DashboardModule.tsx"
+        },
+        {
+          "path": "tests/hwmon/Program.cs"
+        }
+      ],
+      "rootCause": "UpdateVisitor подавляет исключение hardware.Update и продолжает обработку, а BuildSnapshot считывает доступные значения с новой меткой всего снимка.",
+      "sourceEvidence": {
+        "path": "docs/audit/work-network-hardware.md",
+        "line": 136
+      },
+      "summary": "Снимок содержит каналы только устройств с успешным обновлением и передаёт частичность.",
+      "regressionTest": "HwmonFixtures; hwmon_generation_rejects_old_cache_replay_and_closed_stream",
+      "verification": "Целевая локальная регрессия прошла в итоговом прогоне.",
+      "residualRisk": "Проверить поддерживаемые устройства и отказ PawnIO. Подтвердить принадлежность температуры NVMe, дополнительных каналов и порогов.",
+      "nativeVerification": "Проверить поддерживаемые устройства и отказ PawnIO. Подтвердить принадлежность температуры NVMe, дополнительных каналов и порогов.",
+      "originalReleaseGate": "conditional",
+      "releaseBlocker": "Условие релиза и нативная приёмка открыты."
+    },
+    {
+      "id": "A08-HW-005",
+      "phase": "08B.3",
+      "priority": "P2",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/lib.rs"
+        },
+        {
+          "path": "src-tauri/src/hwmon_protocol.rs"
+        }
+      ],
+      "rootCause": "по истечении двух секунд результат child.kill игнорируется, затем child.wait вызывается без ограничения под общей блокировкой жизненного цикла.",
+      "sourceEvidence": {
+        "path": "docs/audit/work-network-hardware.md",
+        "line": 144
+      },
+      "summary": "Остановка ограничена по времени, дескриптор прежнего процесса удерживается при неподтверждённом завершении.",
+      "regressionTest": "stop_bounds_wait_when_kill_is_denied_or_exit_is_unconfirmed",
+      "verification": "Целевая локальная регрессия прошла в итоговом прогоне.",
+      "residualRisk": "Проверить Windows process/pipe lifecycle на чистом стенде, без изменения системных политик.",
+      "nativeVerification": "Проверить Windows process/pipe lifecycle на чистом стенде, без изменения системных политик.",
+      "originalReleaseGate": "conditional",
+      "releaseBlocker": "Условие релиза и нативная приёмка открыты."
+    },
+    {
+      "id": "A08-DIA-001",
+      "phase": "08B.3",
+      "priority": "P2",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/system_diagnostics/pnp_quick.ps1"
+        },
+        {
+          "path": "src-tauri/src/system_diagnostics/adapters.rs"
+        }
+      ],
+      "rootCause": "Поставщик берёт первые 2 049 записей, не передаёт флаг ограничения или количество неизвестных кодов.",
+      "sourceEvidence": {
+        "path": "docs/audit/work-management-diagnostics.md",
+        "line": 186
+      },
+      "summary": "Пропуск и усечение снижают покрытие PnP. Подтверждённые коды сохраняются, при недостаточном покрытии нулевой счётчик не трактуется как Healthy.",
+      "regressionTest": "pnp_preserves_observed_failures_and_marks_unseen_coverage",
+      "verification": "Целевая локальная регрессия прошла в итоговом прогоне.",
+      "residualRisk": "Проверить Quick и Full с нативным Win32_PnPEntity, включая отключённые и недоступные устройства.",
+      "nativeVerification": "Проверить Quick и Full с нативным Win32_PnPEntity, включая отключённые и недоступные устройства.",
+      "originalReleaseGate": "not-required",
+      "releaseBlocker": "Самостоятельный обязательный блокер не выделен. Нативная приёмка открыта."
+    },
+    {
+      "id": "A08-DIA-002",
+      "phase": "08B.3",
+      "priority": "P2",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/app_manager/inventory.rs"
+        },
+        {
+          "path": "src-tauri/src/app_manager/mod.rs"
+        },
+        {
+          "path": "src-tauri/src/lib.rs"
+        },
+        {
+          "path": "src-tauri/src/system_diagnostics/adapters.rs"
+        },
+        {
+          "path": "src/components/modules/UnifiedDiagnostics.tsx"
+        }
+      ],
+      "rootCause": "При существующем кеше с неизвестным временем данные маркируются at от нового запуска.",
+      "sourceEvidence": {
+        "path": "docs/audit/work-management-diagnostics.md",
+        "line": 194
+      },
+      "summary": "Кеш сохраняет время инвентаризации. Устаревший результат отделён от текущего, для неизвестного времени UI и экспорт выводят Н/Д или пустое поле.",
+      "regressionTest": "cached_observations_keep_the_original_time_and_mark_staleness",
+      "verification": "Целевая локальная регрессия прошла в итоговом прогоне.",
+      "residualRisk": "Проверить время в карточке, History и трёх форматах экспорта с сохранённым снимком.",
+      "nativeVerification": "Проверить время в карточке, History и трёх форматах экспорта с сохранённым снимком.",
+      "originalReleaseGate": "not-required",
+      "releaseBlocker": "Самостоятельный обязательный блокер не выделен. Нативная приёмка открыта."
+    },
+    {
+      "id": "A08-DIA-003",
+      "phase": "08B.3",
+      "priority": "P2",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/system_diagnostics/engine.rs"
+        },
+        {
+          "path": "src-tauri/src/system_diagnostics/mod.rs"
+        },
+        {
+          "path": "src-tauri/src/system_diagnostics/providers.rs"
+        },
+        {
+          "path": "src-tauri/src/aurora_core/operations.rs"
+        },
+        {
+          "path": "tests/unifiedDiagnostics.test.ts"
+        }
+      ],
+      "rootCause": "UI показывает «до N с», движок вызывает адаптер синхронно и замеряет результат.",
+      "sourceEvidence": {
+        "path": "docs/audit/work-management-diagnostics.md",
+        "line": 202
+      },
+      "summary": "Срок из реестра ограничивает ожидание провайдера, отдельные состояния и завершённые свидетельства сохраняются при отмене.",
+      "regressionTest": "provider_deadline_returns_without_waiting_for_a_blocked_provider; execution_continues_past_timeout_and_retains_partial_after_cancel",
+      "verification": "Целевая локальная регрессия прошла в итоговом прогоне.",
+      "residualRisk": "На нативных блокировках проверить возврат и восстановление провайдера. У провайдера, зависшего в Windows I/O, адаптер может оставаться занятым после срока.",
+      "nativeVerification": "На нативных блокировках проверить возврат и восстановление провайдера. У провайдера, зависшего в Windows I/O, адаптер может оставаться занятым после срока.",
+      "originalReleaseGate": "not-required",
+      "releaseBlocker": "Самостоятельный обязательный блокер не выделен. Нативная приёмка открыта."
+    },
+    {
+      "id": "A08-DIA-004",
+      "phase": "08B.3",
+      "priority": "P2",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/system_diagnostics/inventory.rs"
+        },
+        {
+          "path": "src-tauri/src/system_diagnostics/smbios.rs"
+        },
+        {
+          "path": "src-tauri/src/system_diagnostics/adapters.rs"
+        },
+        {
+          "path": "src-tauri/src/system_diagnostics/snapshots.rs"
+        }
+      ],
+      "rootCause": "У каждого модуля DIMM одинаковые названия показателей и SMBIOS-источник.",
+      "sourceEvidence": {
+        "path": "docs/audit/work-management-diagnostics.md",
+        "line": 210
+      },
+      "summary": "Сравнение DIMM использует уникальные слот и банк. Несопоставимые версии, неизвестная идентичность и частичное покрытие препятствуют ложному сравнению.",
+      "regressionTest": "dimm_comparison_keys_are_stable_under_reordering; missing_check_is_only_a_coverage_change",
+      "verification": "Целевая локальная регрессия прошла в итоговом прогоне.",
+      "residualRisk": "Проверить накопленные отчёты и SMBIOS OEM с неоднозначными локаторами.",
+      "nativeVerification": "Проверить накопленные отчёты и SMBIOS OEM с неоднозначными локаторами.",
+      "originalReleaseGate": "not-required",
+      "releaseBlocker": "Самостоятельный обязательный блокер не выделен. Нативная приёмка открыта."
+    },
+    {
+      "id": "A08-DIA-005",
+      "phase": "08B.3",
+      "priority": "P3",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/system_diagnostics/adapters.rs"
+        },
+        {
+          "path": "src-tauri/src/system_diagnostics/engine.rs"
+        }
+      ],
+      "rootCause": "Общий поставщик сохраняет технический Timeout.",
+      "sourceEvidence": {
+        "path": "docs/audit/work-management-diagnostics.md",
+        "line": 218
+      },
+      "summary": "HVCI и VBS наследуют фактический статус Win32_DeviceGuard. Таймаут, отказ и неизвестность различаются.",
+      "regressionTest": "platform_security_provider_timeout_remains_timed_out",
+      "verification": "Целевая локальная регрессия прошла в итоговом прогоне.",
+      "residualRisk": "Проверить нативные CIM/VBS, отказ политики и таймаут под обычным токеном.",
+      "nativeVerification": "Проверить нативные CIM/VBS, отказ политики и таймаут под обычным токеном.",
+      "originalReleaseGate": "not-required",
+      "releaseBlocker": "Самостоятельный обязательный блокер не выделен. Нативная приёмка открыта."
+    },
+    {
+      "id": "A08-CLN-002",
+      "phase": "08B.3",
+      "priority": "P2",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/cleanup_center/categories.rs"
+        },
+        {
+          "path": "src-tauri/src/cleanup_center/mod.rs"
+        },
+        {
+          "path": "src-tauri/src/cleanup_fs.rs"
+        },
+        {
+          "path": "src/components/modules/CleanupModule.tsx"
+        }
+      ],
+      "rootCause": "поиск корней профилей возвращает только найденные пути.",
+      "sourceEvidence": {
+        "path": "docs/audit/work-storage.md",
+        "line": 67
+      },
+      "summary": "Бюджет и отмена действуют во время поиска профилей. Пустой, частичный и недоступный обход отображаются по-разному.",
+      "regressionTest": "browser_discovery_distinguishes_empty_excluded_capped_and_cancelled",
+      "verification": "Целевая локальная регрессия прошла в итоговом прогоне.",
+      "residualRisk": "Проверить ограниченные профили на синтетическом NTFS и корректность счётчиков в WebView2.",
+      "nativeVerification": "Проверить ограниченные профили на синтетическом NTFS и корректность счётчиков в WebView2.",
+      "originalReleaseGate": "conditional",
+      "releaseBlocker": "Условие релиза и нативная приёмка открыты."
+    },
+    {
+      "id": "A08-CLN-003",
+      "phase": "08B.3",
+      "priority": "P2",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/app_manager/mod.rs"
+        },
+        {
+          "path": "src-tauri/src/cleanup_center/inspectors.rs"
+        }
+      ],
+      "rootCause": "список ID, имен и версий считывается перед постановкой работы.",
+      "sourceEvidence": {
+        "path": "docs/audit/work-storage.md",
+        "line": 80
+      },
+      "summary": "App Leftovers удерживает одно поколение приложения для записей, файловых сигналов и сопоставления SCM.",
+      "regressionTest": "cleanup_keeps_captured_inventory_after_refresh",
+      "verification": "Целевая локальная регрессия прошла в итоговом прогоне.",
+      "residualRisk": "Проверить одновременное обновление инвентаря и App Leftovers при живом SCM.",
+      "nativeVerification": "Проверить одновременное обновление инвентаря и App Leftovers при живом SCM.",
+      "originalReleaseGate": "conditional",
+      "releaseBlocker": "Условие релиза и нативная приёмка открыты."
+    },
+    {
+      "id": "A08-CLN-004",
+      "phase": "08B.3",
+      "priority": "P3",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/cleanup_center/windows_components.rs"
+        },
+        {
+          "path": "src-tauri/src/cleanup_center/inspectors.rs"
+        }
+      ],
+      "rootCause": "отбрасываемые при нормализации строки (пустое имя или более 256 байт) не помечают результат частичным; CIM допускает для имени до 260 символов, в приложении используется длина UTF-8 в байтах.",
+      "sourceEvidence": {
+        "path": "docs/audit/work-storage.md",
+        "line": 89
+      },
+      "summary": "Нормализация поддерживает Unicode, сохраняет неизвестный статус и передаёт неполноту при пропусках или усечении CIM.",
+      "regressionTest": "optional_features_keep_unicode_and_propagate_dropped_rows",
+      "verification": "Целевая локальная регрессия прошла в итоговом прогоне.",
+      "residualRisk": "Проверить нативный Win32_OptionalFeature и источники провизии с обычными правами.",
+      "nativeVerification": "Проверить нативный Win32_OptionalFeature и источники провизии с обычными правами.",
+      "originalReleaseGate": "not-required",
+      "releaseBlocker": "Самостоятельный обязательный блокер не выделен. Нативная приёмка открыта."
+    },
+    {
+      "id": "A08-SYS-001",
+      "phase": "08B.3",
+      "priority": "P2",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/app_manager/inventory.rs"
+        },
+        {
+          "path": "src-tauri/src/app_manager/inventory/windows_sources.rs"
+        },
+        {
+          "path": "src-tauri/src/app_manager/snapshots.rs"
+        }
+      ],
+      "rootCause": "Ошибка чтения ключа или пропущенная регистрация увеличивает skipped, а ограниченное перечисление источника прекращается через take.",
+      "sourceEvidence": {
+        "path": "docs/audit/work-management-diagnostics.md",
+        "line": 25
+      },
+      "summary": "Пропуски и усечение учитываются. Неполный или старый снимок не подтверждает исчезновение и первое появление записи.",
+      "regressionTest": "snapshot_reports_disappearance_without_inventing_uninstall_and_compares_versions",
+      "verification": "Целевая локальная регрессия прошла в итоговом прогоне.",
+      "residualRisk": "Проверить источники HKLM/HKCU обеих разрядностей и AppX при неполном чтении.",
+      "nativeVerification": "Проверить источники HKLM/HKCU обеих разрядностей и AppX при неполном чтении.",
+      "originalReleaseGate": "not-required",
+      "releaseBlocker": "Самостоятельный обязательный блокер не выделен. Нативная приёмка открыта."
+    },
+    {
+      "id": "A08-SYS-002",
+      "phase": "08B.3",
+      "priority": "P2",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/services_manager/snapshots.rs"
+        },
+        {
+          "path": "src-tauri/src/lib.rs"
+        }
+      ],
+      "rootCause": "При невозможности перечитать статус снимок копирует строку старой инвентаризации и устанавливает общий флаг partial.",
+      "sourceEvidence": {
+        "path": "docs/audit/work-management-diagnostics.md",
+        "line": 45
+      },
+      "summary": "Служба имеет подтверждённое состояние с датой наблюдения или явно недоступное состояние. Startup подтверждает мутацию повторным чтением.",
+      "regressionTest": "runtime_is_distinct_from_config_and_rollback_is_unavailable; startup_reports_unconfirmed_and_partial_mutations_without_claiming_success",
+      "verification": "Целевая локальная регрессия прошла в итоговом прогоне.",
+      "residualRisk": "Проверить ACL SCM и подтверждение состояния Startup в отдельном профиле с тестовыми записями.",
+      "nativeVerification": "Проверить ACL SCM и подтверждение состояния Startup в отдельном профиле с тестовыми записями.",
+      "originalReleaseGate": "not-required",
+      "releaseBlocker": "Самостоятельный обязательный блокер не выделен. Нативная приёмка открыта."
+    },
+    {
+      "id": "A08-SYS-005",
+      "phase": "08B.3",
+      "priority": "P2",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/process_intelligence/mod.rs"
+        },
+        {
+          "path": "src-tauri/src/process_intelligence/recording.rs"
+        },
+        {
+          "path": "src-tauri/src/process_intelligence/background_load.rs"
+        },
+        {
+          "path": "src/components/modules/ProcessLoadPanel.tsx"
+        }
+      ],
+      "rootCause": "IPC запроса фоновой нагрузки при выборе сохранённой записи читает библиотеку и снова разбирает все строки файла, затем строит интервалы и сортирует весь набор. offset применяется только после сортировки, а UI изменяет запрос при смене страницы, фильтра и порядка.",
+      "sourceEvidence": {
+        "path": "docs/audit/work-management-diagnostics.md",
+        "line": 65
+      },
+      "summary": "Один агрегированный срез и порядок страниц используются повторно по ревизии записи. Изменение источника пересчитывает срез, позиция ограничена текущим набором.",
+      "regressionTest": "recorded_overview_loads_once_per_revision_and_changes_page_safely",
+      "verification": "Целевая локальная регрессия прошла в итоговом прогоне.",
+      "residualRisk": "Проверить страницы большой нативной записи и повторное использование PID в WebView2.",
+      "nativeVerification": "Проверить страницы большой нативной записи и повторное использование PID в WebView2.",
+      "originalReleaseGate": "not-required",
+      "releaseBlocker": "Самостоятельный обязательный блокер не выделен. Нативная приёмка открыта."
+    },
+    {
+      "id": "A08-NET-006",
+      "phase": "08B.3",
+      "priority": "P2",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/network_intelligence/tls_inspector.rs"
+        }
+      ],
+      "rootCause": "OnceLock удерживает Result загрузки корней до завершения процесса.",
+      "sourceEvidence": {
+        "path": "docs/audit/work-network-hardware.md",
+        "line": 17
+      },
+      "summary": "Корни перечитываются на каждую проверку. Пустой и неполный ответ источника явно недоступен.",
+      "regressionTest": "reloads_trust_store_on_each_inspection_and_recovers_after_failure",
+      "verification": "Целевая локальная регрессия прошла в итоговом прогоне.",
+      "residualRisk": "Проверить смену и восстановление доверия на штатном Windows-стенде.",
+      "nativeVerification": "Проверить смену и восстановление доверия на штатном Windows-стенде.",
+      "originalReleaseGate": "not-required",
+      "releaseBlocker": "Самостоятельный обязательный блокер не выделен. Нативная приёмка открыта."
+    },
+    {
+      "id": "A08-NET-007",
+      "phase": "08B.3",
+      "priority": "P2",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/network_intelligence/network_diagnostics.rs"
+        },
+        {
+          "path": "src-tauri/src/network_intelligence/diagnostic_engine.rs"
+        },
+        {
+          "path": "src-tauri/src/lib.rs"
+        },
+        {
+          "path": "src/components/modules/DashboardModule.tsx"
+        }
+      ],
+      "rootCause": "отсутствие обоих маршрутов по умолчанию даёт Critical в этапе Local и в выводе.",
+      "sourceEvidence": {
+        "path": "docs/audit/work-network-hardware.md",
+        "line": 25
+      },
+      "summary": "Маршрут по умолчанию отделён от фактической доступности. Dashboard сохраняет метод, исход, число проб и измеренный ноль.",
+      "regressionTest": "missing_default_route_with_independent_success_is_not_critical; route_sampling_preserves_zero_and_keeps_failed_methods_separate",
+      "verification": "Целевая локальная регрессия прошла в итоговом прогоне.",
+      "residualRisk": "Проверить маршруты VPN и цели с явным согласием, учитывая выбранный протокол и область.",
+      "nativeVerification": "Проверить маршруты VPN и цели с явным согласием, учитывая выбранный протокол и область.",
+      "originalReleaseGate": "not-required",
+      "releaseBlocker": "Самостоятельный обязательный блокер не выделен. Нативная приёмка открыта."
+    },
+    {
+      "id": "A08-COR-001",
+      "phase": "08B.3",
+      "priority": "P2",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/aurora_core/history.rs"
+        },
+        {
+          "path": "src-tauri/src/aurora_core/operations.rs"
+        },
+        {
+          "path": "src-tauri/src/aurora_core/tests.rs"
+        }
+      ],
+      "rootCause": "Лимит 4 МиБ проверяется на чтении. save сериализует и сохраняет весь документ без проверки длины.",
+      "sourceEvidence": {
+        "path": "docs/audit/aurora-2.1-independent-audit.md",
+        "line": 57
+      },
+      "summary": "Запись и чтение ограничены 4 МиБ. Ошибки сохранения видны в состоянии операции, прежний файл остаётся на месте.",
+      "regressionTest": "history_size_boundary_preserves_existing_data_on_failed_save; operation_exposes_history_save_failure_without_overwriting_primary_failure",
+      "verification": "Целевая локальная регрессия прошла в итоговом прогоне.",
+      "residualRisk": "Проверить заполнение профиля и отказ записи на Windows, сохранение оригинала и уведомление в UI.",
+      "nativeVerification": "Проверить заполнение профиля и отказ записи на Windows, сохранение оригинала и уведомление в UI.",
+      "originalReleaseGate": "not-required",
+      "releaseBlocker": "Самостоятельный обязательный блокер не выделен. Нативная приёмка открыта."
+    },
+    {
+      "id": "A08-COR-003",
+      "phase": "08B.3",
+      "priority": "P2",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/aurora_core/operations.rs"
+        },
+        {
+          "path": "src-tauri/src/aurora_core/tests.rs"
+        }
+      ],
+      "rootCause": "OnceLock<Result<History, Error>> запоминает и временный отказ, например занятость файла блокировки другим экземпляром.",
+      "sourceEvidence": {
+        "path": "docs/audit/aurora-2.1-independent-audit.md",
+        "line": 75
+      },
+      "summary": "История повторяет временное открытие после ограничителя частоты. Сохраняет ошибки будущей схемы, корректный терминальный статус и частичный результат.",
+      "regressionTest": "history_retries_busy_profile_and_preserves_future_schema; accepted_cancellation_at_completion_records_partial_only_when_work_exists",
+      "verification": "Целевая локальная регрессия прошла в итоговом прогоне.",
+      "residualRisk": "Проверить два штатных экземпляра, перезапуск и автоматический экспорт после отказа.",
+      "nativeVerification": "Проверить два штатных экземпляра, перезапуск и автоматический экспорт после отказа.",
+      "originalReleaseGate": "not-required",
+      "releaseBlocker": "Самостоятельный обязательный блокер не выделен. Нативная приёмка открыта."
+    },
+    {
+      "id": "A08-STO-005",
+      "phase": "08B.3",
+      "priority": "P2",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/lib.rs"
+        },
+        {
+          "path": "src-tauri/src/storage_index.rs"
+        },
+        {
+          "path": "src/hooks/useStorageScanner.ts"
+        }
+      ],
+      "rootCause": "перечислитель собирает имя и сведения каждого файла и полное дерево каталогов.",
+      "sourceEvidence": {
+        "path": "docs/audit/work-storage.md",
+        "line": 102
+      },
+      "summary": "Индекс имеет бюджеты объектов, памяти и глубины. Повторное сканирование вытесняет прежнее поколение для цели и обозначает частичность.",
+      "regressionTest": "storage_index_budget_and_generation_are_bounded_independently; storage_scans_unicode_hardlinks_as_distinct_logical_entries",
+      "verification": "Целевая локальная регрессия прошла в итоговом прогоне.",
+      "residualRisk": "Утвердить пороги в приёмке и замерить ресурсы на большом томе. Оценка памяти не равна измеренному RSS.",
+      "nativeVerification": "Утвердить пороги в приёмке и замерить ресурсы на большом томе. Оценка памяти не равна измеренному RSS.",
+      "originalReleaseGate": "conditional",
+      "releaseBlocker": "Условие релиза и нативная приёмка открыты."
+    },
+    {
+      "id": "A08-STO-007",
+      "phase": "08B.3",
+      "priority": "P2",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/lib.rs"
+        },
+        {
+          "path": "src-tauri/src/cleanup_fs.rs"
+        }
+      ],
+      "rootCause": "удерживается верхний путь до выбранного корня.",
+      "sourceEvidence": {
+        "path": "docs/audit/work-storage.md",
+        "line": 120
+      },
+      "summary": "Вложенные каталоги открываются с проверкой родительского дескриптора и удержанием цепочки до окончания обхода.",
+      "regressionTest": "storage_subdirectory_requires_the_pinned_indices_parent; storage_scans_unicode_hardlinks_as_distinct_logical_entries",
+      "verification": "Целевая локальная регрессия прошла в итоговом прогоне.",
+      "residualRisk": "Проверить нативные отказы доступа и подмену объекта на отдельном синтетическом NTFS-стенде при активной защите.",
+      "nativeVerification": "Проверить нативные отказы доступа и подмену объекта на отдельном синтетическом NTFS-стенде при активной защите.",
+      "originalReleaseGate": "required",
+      "releaseBlocker": "Обязательная нативная приёмка открыта."
+    },
+    {
+      "id": "A08-STO-010",
+      "phase": "08B.3",
+      "priority": "P2",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/storage_intelligence/insights.rs"
+        },
+        {
+          "path": "src-tauri/src/storage_index.rs"
+        },
+        {
+          "path": "src/components/modules/StorageInsights.tsx"
+        },
+        {
+          "path": "tests/storageInsights.test.ts"
+        }
+      ],
+      "rootCause": "чтение одной страницы идет полным проходом области, хранит все совпадения и пути папок в новых векторах, затем выбирает и сортирует нужную часть.",
+      "sourceEvidence": {
+        "path": "docs/audit/work-storage.md",
+        "line": 162
+      },
+      "summary": "Ограниченный индекс хранит ранжирование для текущего набора фильтров. Страницы используют стабильный порядок и отклоняют прежние ответы.",
+      "regressionTest": "largest_reuses_ranked_unicode_index_across_pages_and_abandons_cancelled_refresh; a page from a superseded scan or filter cannot replace the latest IPC response",
+      "verification": "Целевая локальная регрессия прошла в итоговом прогоне.",
+      "residualRisk": "Утвердить задержки первого ранжирования, переключения фильтра и выгрузки большого тома в нативном приложении.",
+      "nativeVerification": "Утвердить задержки первого ранжирования, переключения фильтра и выгрузки большого тома в нативном приложении.",
+      "originalReleaseGate": "conditional",
+      "releaseBlocker": "Условие релиза и нативная приёмка открыты."
+    },
+    {
+      "id": "A08-STO-006",
+      "phase": "08B.4",
+      "priority": "Improvement",
+      "status": "Mitigated",
+      "changes": [
+        {
+          "path": "src-tauri/src/storage_intelligence/files.rs"
+        },
+        {
+          "path": "src-tauri/src/storage_intelligence/file_commands.rs"
+        },
+        {
+          "path": "src-tauri/src/storage_intelligence/image_commands.rs"
+        },
+        {
+          "path": "src-tauri/src/storage_intelligence/mod.rs"
+        },
+        {
+          "path": "src-tauri/src/storage_intelligence/file_compare.rs"
+        },
+        {
+          "path": "src-tauri/src/storage_intelligence/archive_inspector.rs"
+        },
+        {
+          "path": "src-tauri/src/storage_intelligence/duplicates.rs"
+        },
+        {
+          "path": "src-tauri/src/storage_intelligence/hashing.rs"
+        },
+        {
+          "path": "src-tauri/src/storage_intelligence/similar_images.rs"
+        },
+        {
+          "path": "src/components/modules/StorageModule.tsx"
+        },
+        {
+          "path": "docs/storage-intelligence.md"
+        }
+      ],
+      "rootCause": "Снимок индекса хранит базовые метаданные. Физическая идентичность доступна с первого открытия инструментом.",
+      "sourceEvidence": {
+        "path": "docs/audit/work-storage.md",
+        "line": 111
+      },
+      "summary": "UI, CSV и History сообщают границы проверки. Проверка ID между открытиями сохранена. Индекс не запрашивает новый файловый дескриптор для каждой записи.",
+      "regressionTest": "index_metadata_match_and_physical_identity_have_distinct_guarantees",
+      "verification": "Синтетические записи с одинаковым размером и временем и разными ID. Проверены первый доступ, физический ID повторного открытия и текст CSV. Лимит снимка проверен на 251 000 входных записей.",
+      "residualRisk": "Подмена на объект с тем же размером и временем до первого открытия может остаться незамеченной.",
+      "nativeVerification": "На тестовом томе Windows подтвердить точность маркировки при первом чтении, частичном ответе, повторном открытии, в UI и выгрузках.",
+      "originalReleaseGate": "not-required",
+      "releaseBlocker": "Самостоятельного блокера при явной маркировке нет. Строгая неизменность снимка остаётся открытой."
+    },
+    {
+      "id": "A08-STO-008",
+      "phase": "08B.4",
+      "priority": "P2",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/storage_intelligence/text_diff.rs"
+        },
+        {
+          "path": "src-tauri/src/storage_intelligence/file_compare.rs"
+        },
+        {
+          "path": "src/components/modules/StorageFileCompare.tsx"
+        }
+      ],
+      "rootCause": "Статус сравнивал исходные байты, а diff использовал декодирование и нормализацию.",
+      "sourceEvidence": {
+        "path": "docs/audit/work-storage.md",
+        "line": 144
+      },
+      "summary": "В Rust, UI, History и CSV отдельные формулировки для точного совпадения, эквивалентного текста и различий.",
+      "regressionTest": "normalized_equivalence_is_independent_of_byte_equality_and_diff_rendering",
+      "verification": "Локально проверены UTF-16, BOM, переносы, регистр, пробелы, реальное различие и CSV.",
+      "residualRisk": "Интеграция трёх статусов в нативном UI остаётся открыта.",
+      "nativeVerification": "Проверить на локальных профилях Windows точное и эквивалентное совпадение, реальное различие и текст в UI, CSV и History.",
+      "originalReleaseGate": "conditional",
+      "releaseBlocker": "Нативная проверка перед публичным выпуском режима Text открыта."
+    },
+    {
+      "id": "A08-STO-009",
+      "phase": "08B.4",
+      "priority": "P2",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/storage_intelligence/archive_inspector.rs"
+        },
+        {
+          "path": "docs/storage-intelligence.md"
+        }
+      ],
+      "rootCause": "Метод и часть признаков брались из центральной записи без сверки общих полей.",
+      "sourceEvidence": {
+        "path": "docs/audit/work-storage.md",
+        "line": 153
+      },
+      "summary": "Инспектор сообщает расхождения метода и Data Descriptor, обрабатывает ZIP64 и пропускает допустимые заполнители потоковой записи.",
+      "regressionTest": "zip_header_checks_methods_flags_and_streamed_or_zip64_sizes",
+      "verification": "Локально проверены безопасные подставные пары заголовков, ZIP64, AES, потоковые поля и записи с повторным именем.",
+      "residualRisk": "Проверка остаётся структурной. Целостность распакованных данных выходит за её пределы.",
+      "nativeVerification": "Подтвердить предупреждения UI на безопасных локальных ZIP/ZIP64 с потоковыми и обычными членами.",
+      "originalReleaseGate": "conditional",
+      "releaseBlocker": "Нативная проверка перед публикацией гарантий структурной проверки открыта."
+    },
+    {
+      "id": "A08-SYS-006",
+      "phase": "08B.4",
+      "priority": "P2",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src-tauri/src/lib.rs"
+        },
+        {
+          "path": "src/hooks/useStartupManager.ts"
+        }
+      ],
+      "rootCause": "Run или имя файла изменялись до отказа StartupApproved. UI получал ошибку и оставлял прежний снимок.",
+      "sourceEvidence": {
+        "path": "docs/audit/work-management-diagnostics.md",
+        "line": 82
+      },
+      "summary": "Изменения Run и StartupApproved объединены в транзакцию. Файловая ветка возвращает отдельные исходы Applied, Partial, Failed и Unconfirmed с перечитанным состоянием.",
+      "regressionTest": "startup_reports_unconfirmed_and_partial_mutations_without_claiming_success",
+      "verification": "Подставной сценарий переименования, отказа второго шага, перечитывания и успешного повтора прошёл.",
+      "residualRisk": "Поведение ACL, Run и StartupApproved с реальными правами в Windows требует нативного стенда.",
+      "nativeVerification": "В отдельном профиле воспроизвести успешную транзакцию, контролируемый отказ StartupApproved, частичный файловый исход, перечитывание и повтор.",
+      "originalReleaseGate": "not-required",
+      "releaseBlocker": "Отдельного блокера в исходном аудите нет."
+    },
+    {
+      "id": "A08-TBX-001",
+      "phase": "08B.4",
+      "priority": "P3",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src/lib/toolbox/privacy.ts"
+        },
+        {
+          "path": "src-tauri/src/toolbox.rs"
+        },
+        {
+          "path": "tests/toolbox.test.ts"
+        },
+        {
+          "path": "docs/toolbox.md"
+        }
+      ],
+      "rootCause": "TEL и EMAIL сериализовались общим экранированием текста, которое допускало многострочные значения.",
+      "sourceEvidence": {
+        "path": "docs/audit/aurora-2.1-independent-audit.md",
+        "line": 132
+      },
+      "summary": "TEL и EMAIL валидируются как однострочные значения, Unicode имени и экранирование сохранены.",
+      "regressionTest": "vCard validates single contact fields and preserves Unicode names; write_qr_fixture",
+      "verification": "Фронтенд проверил допустимое и недопустимое. ZXing-C++ подтвердил точные UTF-8 байты четырёх QR-фикстур.",
+      "residualRisk": "Конкретная адресная книга может интерпретировать контакт иначе, чем декодер QR.",
+      "nativeVerification": "Импортировать синтетический контакт с Unicode в независимую адресную книгу на нативном стенде.",
+      "originalReleaseGate": "not-required",
+      "releaseBlocker": "Отдельного блокера в исходном аудите нет. Нативная приёмка QR открыта."
+    },
+    {
+      "id": "A08-UX-001",
+      "phase": "08B.4",
+      "priority": "P3",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "src/components/modules/HistoryModule.tsx"
+        },
+        {
+          "path": "tests/qa/phase08b4-browser.mjs"
+        },
+        {
+          "path": "docs/aurora-core.md"
+        },
+        {
+          "path": "docs/visual-ux.md"
+        }
+      ],
+      "rootCause": "Успех нового запроса оставлял прошлую ошибку видимой. Запоздалый ответ мог изменить состояние страницы.",
+      "sourceEvidence": {
+        "path": "docs/audit/aurora-2.1-independent-audit.md",
+        "line": 145
+      },
+      "summary": "Состояния чтения, подписки и действий разделены. Ошибка чтения сбрасывается после успеха текущего запроса. Запоздалые ответы игнорируются.",
+      "regressionTest": "tests/qa/phase08b4-browser.mjs, History failure and refresh",
+      "verification": "Chromium с подставным IPC подтвердил сбой, восстановление по событию и игнорирование старого отказа.",
+      "residualRisk": "Различия поведения WebView2, доставки нативного события и DPI остаются открыты.",
+      "nativeVerification": "В чистом WebView2-профиле проверить временный отказ, обновление с успехом, смену фильтра и навигацию клавиатурой.",
+      "originalReleaseGate": "not-required",
+      "releaseBlocker": "Отдельного блокера в исходном аудите нет. Нативная приёмка открыта."
+    },
+    {
+      "id": "A08-ENV-001",
+      "phase": "08B.5",
+      "priority": "P1",
+      "status": "Blocked",
+      "changes": [
+        {
+          "path": "docs/audit/phase-08b-5-report.md"
+        },
+        {
+          "path": "docs/audit/aurora-2.1-native-acceptance-matrix.md"
+        }
+      ],
+      "rootCause": "Два отдельных исторических исхода Windows, отказ запуска и fatal exit runner, не сопоставлены с точным файлом и событием защиты.",
+      "sourceEvidence": {
+        "path": "docs/audit/aurora-2.1-independent-audit.md",
+        "line": 239
+      },
+      "summary": "Проверены действующие каналы Windows, Defender, три старых SHA-256, Authenticode и исторические журналы. Подготовлена одна нативная матрица.",
+      "regressionTest": "Сопоставление старых хешей, метаданных, событий WinEvent и Defender. WIN-01 и WIN-02 остаются обязательными.",
+      "verification": "Старые файлы не подписаны. Доступные каналы не дали связанного события; старый отказ, fatal exit и карантин не образуют установленной причинной цепочки.",
+      "residualRisk": "Отказ может повториться у подписанного production-кандидата либо иметь отдельное окружение. Сохраняется неполная нативная приёмка.",
+      "nativeVerification": "На чистом Windows x64 с активной защитой проверить источник и подпись кандидата, штатный запуск, WebView2, Sidecar и полный Rust-прогон. При отказе связать время, хеш, код и правило.",
+      "originalReleaseGate": "required",
+      "releaseBlocker": "Обязательная нативная приёмка и доверие к кандидату открыты."
+    },
+    {
+      "id": "A08-RLS-001",
+      "phase": "08B.5",
+      "priority": "P1",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": "package.json"
+        },
+        {
+          "path": "package-lock.json"
+        },
+        {
+          "path": "src-tauri/Cargo.toml"
+        },
+        {
+          "path": "src-tauri/Cargo.lock"
+        },
+        {
+          "path": "src-tauri/tauri.conf.json"
+        },
+        {
+          "path": "hwmon-sidecar/nexus-hwmon.csproj"
+        },
+        {
+          "path": "scripts/check-release-version.mjs"
+        },
+        {
+          "path": "README.md"
+        }
+      ],
+      "rootCause": "Манифесты и компоненты использовали прежнюю версию 2.0.0.",
+      "sourceEvidence": {
+        "path": "docs/audit/aurora-2.1-independent-audit.md",
+        "line": 200
+      },
+      "summary": "Согласована продуктовая версия 2.1.0 во всех точках, включая lock-файлы. Build hook и CI проверяют согласованность.",
+      "regressionTest": "npm run release:check, структура профиля, история схемы, автоэкспорт, версии PE Sidecar.",
+      "verification": "Проверка версий принимает согласованные манифесты и отклоняет тестовое расхождение. FileVersion и ProductVersion свежих PE AURORA и Sidecar подтверждают 2.1.0. Rust отчёты получают версию из Cargo.",
+      "residualRisk": "Существующий профиль 2.0, Windows-метаданные установки и публичный подписанный NSIS ещё не проверены вместе.",
+      "nativeVerification": "Подтвердить метаданные подписанного EXE и установщика, версию отчёта и обновление тестового профиля 2.0.",
+      "originalReleaseGate": "required",
+      "releaseBlocker": "Контроль метаданных и обновления публичной поставки остаётся обязательным."
+    },
+    {
+      "id": "A08-RLS-002",
+      "phase": "08B.5",
+      "priority": "P2",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": ".github/workflows/ci.yml"
+        },
+        {
+          "path": "global.json"
+        },
+        {
+          "path": "scripts/check-release-version.mjs"
+        }
+      ],
+      "rootCause": "Push-фильтр перечислял старую ветку feat/aurora-2 и пропускал текущую.",
+      "sourceEvidence": {
+        "path": "docs/audit/aurora-2.1-independent-audit.md",
+        "line": 209
+      },
+      "summary": "Триггеры текущей и релизной веток, PR и ручного запуска согласованы. CI выполняет проверку и сборку без упаковки.",
+      "regressionTest": "Локальный разбор GitHub YAML, соответствие push/PR фильтров, read-only permissions и команды build.",
+      "verification": "Workflow прошёл синтаксическую и статическую проверку; предписанная production-сборка без упаковки выполнена локально. Удалённый запуск и правила обязательности на сервере требуют подтверждения.",
+      "residualRisk": "Runner, доступность pinned toolchains и защита ветки могут отличаться от локального прогона.",
+      "nativeVerification": "Запустить workflow в согласованном репозитории на сохранённой ревизии и проверить его обязательность для целевых веток.",
+      "originalReleaseGate": "required",
+      "releaseBlocker": "Успешный удалённый CI на кандидате обязателен до допуска."
+    },
+    {
+      "id": "A08-RLS-003",
+      "phase": "08B.5",
+      "priority": "P2",
+      "status": "Fixed in Code — Native Verification Pending",
+      "changes": [
+        {
+          "path": ".gitignore"
+        },
+        {
+          "path": "package.json"
+        },
+        {
+          "path": "global.json"
+        },
+        {
+          "path": "hwmon-sidecar/nexus-hwmon.csproj"
+        },
+        {
+          "path": "hwmon-sidecar/packages.lock.json"
+        },
+        {
+          "path": "hwmon-sidecar/ensure-published.mjs"
+        },
+        {
+          "path": "src-tauri/tauri.conf.json"
+        },
+        {
+          "path": "vite.config.ts"
+        },
+        {
+          "path": "index.html"
+        },
+        {
+          "path": "src/App.tsx"
+        },
+        {
+          "path": "src/App.css"
+        },
+        {
+          "path": "src/AuroraShell.css"
+        },
+        {
+          "path": "src/AuroraTheme.css"
+        },
+        {
+          "path": "src/components/TrayHud.tsx"
+        },
+        {
+          "path": "src/components/shell/Sidebar.tsx"
+        },
+        {
+          "path": "src/components/modules/SettingsModule.tsx"
+        },
+        {
+          "path": "src/components/modules/DashboardAurora.css"
+        },
+        {
+          "path": "tests/releaseResources.test.ts"
+        }
+      ],
+      "rootCause": "Повторное использование фиксированной папки без allowlist могло включить посторонние файлы в ресурсы.",
+      "sourceEvidence": {
+        "path": "docs/audit/aurora-2.1-independent-audit.md",
+        "line": 218
+      },
+      "summary": "Сборка публикует в новый staging и требует совпадения 202 файлов. Tauri перечисляет разрешённые пути. Vite включает только используемые frontend-ресурсы. Для воспроизводимого CSS Tailwind анализирует только исходники интерфейса.",
+      "regressionTest": "Sidecar staging rejects missing or unexpected files before packaging; сверка чистой публикации и frontend dist.",
+      "verification": "Два production Vite и два publish Sidecar совпали по 49 и 202 SHA-256 соответственно. Сверена копия всех 202 ресурсов в release/hwmon итоговой сборки. Guard отклоняет недостающие и посторонние файлы.",
+      "residualRisk": "Нужны контроль фактической полезной нагрузки NSIS, лицензионные уведомления и проверка подписанного комплекта.",
+      "nativeVerification": "Сверить опубликованный набор из чистого CI и подписанный NSIS с разрешённым manifest. Проверить результат установки и полноценный runtime без установленного .NET.",
+      "originalReleaseGate": "required",
+      "releaseBlocker": "Допуск чистого manifest до 08C и фактическая проверка комплекта открыты."
+    }
+  ],
+  "phase08B2": {
+    "auditFilesCompared": 274,
+    "auditFilesUnchanged": 262,
+    "expectedDifferences": 12,
+    "backupFilesVerified": 425,
+    "manifest": "C:/Users/q5947/Desktop/Nexus/aurora-phase08b2-prechange-2026-12-04-48f9ce9015c4/manifest.json",
+    "stage": "local complete; native verification pending",
+    "counts": {
+      "Mitigated": 2,
+      "Fixed in Code — Native Verification Pending": 11
+    },
+    "verification": {
+      "frontendPassed": 70,
+      "targetedRustPassed": 49,
+      "checks": [
+        "TypeScript",
+        "Vite production",
+        "Cargo fmt",
+        "Cargo check --tests --locked --offline",
+        "Clippy with warnings",
+        "Git diff --check"
+      ],
+      "fullNativeAcceptance": "Pending"
+    },
+    "untreatedHistoricalFindings": 32,
+    "changedFilesAfterVerification": {
+      "docs/audit/aurora-2.1-release-checklist.md": "6117192fbef94a23e6c389019fccefeca536a7f3ef17dd3f2861965fbd0d6b63",
+      "docs/audit/aurora-2.1-stabilization-plan.md": "ed4f95f4ec519cfcf1e480883f8a02043e5b78a3c98202378a7a30cb15869afd",
+      "docs/audit/phase-08b-2-report.md": "150612b7ec329495b43761ab63acdda3defafbed8f447c92846bd5b550fbf476",
+      "docs/aurora-2.1-roadmap.md": "57d38d91892c013da4ef04e72651885d467f76501dd401c101da7fcd8deb3a7f",
+      "src-tauri/permissions/window-roles.toml": "83c8f31f571489deb15953f7e183447c88a7c090ec154161b4d1c28bee762990",
+      "src-tauri/src/archive.rs": "8e2286f223b4957b29fc09be5ea0f2523defd3de40973f25c78183eb5eedf73f",
+      "src-tauri/src/aurora_core/contracts.rs": "803c2b687aed1c068c386febe113180da88f463496b3a91f9e8455e195d17c20",
+      "src-tauri/src/aurora_core/mod.rs": "82c706c2ff2e1083b45879e265885d400f16b43b018dce0a4021ebd75d303748",
+      "src-tauri/src/aurora_core/reports.rs": "bc705364007f9b76b0db68fcdaf08317fa4a1a36cf03c22b1f59ef4f0b9e1f56",
+      "src-tauri/src/aurora_core/tests.rs": "d3ab3f3818e9e6dbf67086bce80228dd4ff10d96219b5f86eb9056320bb47a7e",
+      "src-tauri/src/cleanup_center/mod.rs": "fca997f145d0be040386b33cc39dcd14adc81362c77bb277dd730eb601042073",
+      "src-tauri/src/cleanup_fs.rs": "ae71638fb80482c509faf8a50619c4b1b2343ce5c3a20c987a89b5cc9a475f38",
+      "src-tauri/src/cleanup_fs/plan.rs": "a9bc8a2c6b170a073d3fcd000308cc4db045f051d69518de0c4dc0dcfe9dbe04",
+      "src-tauri/src/drop_server.rs": "14f75d9270764736962edd906ee1ac008b529073a00e5e459c0238d1cd35edd8",
+      "src-tauri/src/lib.rs": "78a072da1b5b9c70ecc6b15d8179bbcfdaf2a3860a55e072c89e7047fac0bd2b",
+      "src-tauri/src/storage_intelligence/file_commands.rs": "28bb73e4e367c66f98aedca799b7099ea1dfd3249cd71e72421b200d541597e3",
+      "src-tauri/src/toolbox.rs": "c3507619b03da8b2b4a2fe172bcca1b8e00642bc13e7c93cd354a3d2bee2ffa6",
+      "src-tauri/src/verified_output.rs": "8a26f9c8e53d8f78541151194ab7e351bdd9befac6c71286ec6eb069eff515df",
+      "src/components/TrayHud.tsx": "89a216bddc567aaa33632d46569b3552cc1de100a073221f27bf64325608204d",
+      "src/components/modals/ArchiveCreatorModal.tsx": "752910a9913bf382d457c4beabc12fe31b6509dfd10a7ac79ab0943e3b8c3313",
+      "src/components/modules/CleanupObjects.tsx": "b597fae3a373664a6c6d0ac8a014dc589a5c1fe66cd599ef2f7911ad72ba8e0b",
+      "src/components/modules/DashboardModule.tsx": "b3693a4ef42249e93f1f4954d6b1d404b470f15f40c85992b3b3f656d1231e4f",
+      "src/components/modules/DropModule.tsx": "683d072442f8d19290445c290e3cdbf6e4c0dbf2e1164bb39407df1648777e6b",
+      "src/components/modules/HistoryModule.tsx": "3f8cd5b696efe326b5bc1ce597d06c8a884897ed59b3f5ee6975f855b392496c",
+      "src/components/toolbox/shared.tsx": "fa94ff14ddcac24ff727ebc3a0b3771e1a53a41f5405b3996dac316e0efba643",
+      "src/lib/metricsFormatters.ts": "e150b1fb3e85fd945d5d3f88015afa93947ca3c200eda458003766bff79ad004",
+      "tests/criticalScenarios.test.ts": "f879b5fc3068822d1f55e58c1e794bfc908a81bb80e2c3aa09df4373bae3727d",
+      "tests/systemSafetyPolicy.test.ts": "fa73abecf93c34c3beeb048794570dc41ef23b04ab8c70991e42f08bc4d4415a"
+    }
+  },
+  "latestPhase": "08B.5",
+  "cumulativeCounts": {
+    "Fixed in Code — Native Verification Pending": 50,
+    "Mitigated": 4,
+    "Blocked": 1,
+    "Verified Fixed": 0,
+    "Accepted Limitation": 0,
+    "Open": 0
+  },
+  "phase08B3": {
+    "manifest": "C:/Users/q5947/Desktop/Nexus/aurora-phase08b3-prechange-2026-12-04-1e644370e359/manifest.json",
+    "manifestSha256": "f4b94e250f43c5a9fe626f2f7a1ac718f85ea4495607b02ecbce677563af1271",
+    "sourceFilesVerifiedFrom08B2": 426,
+    "finalManifest": "C:/Users/q5947/Desktop/Nexus/aurora-phase08b3-prechange-2026-12-04-1e644370e359/final/manifest.json",
+    "counts": {
+      "Fixed in Code — Native Verification Pending": 22,
+      "remainingTotal": 10
+    },
+    "verification": {
+      "frontendTestsPassed": 72,
+      "rustTestsPassedUnique": 139,
+      "rustTestsPassedRuns": 141,
+      "nativeRustTestsOpen": 2,
+      "managedFixturePassed": true,
+      "sidecarBuild": "Release .NET SDK 10.0.404; 0 warnings, 0 errors",
+      "typeScript": "passed",
+      "viteBuild": "passed; chunk 506.64 kB",
+      "cargoFmt": "passed",
+      "cargoCheckTestsLocked": "passed",
+      "clippy": "passed; 96 test-target warnings, including 88 duplicates",
+      "gitDiffCheck": "passed",
+      "rustLog": "C:/Users/q5947/AppData/Local/Temp/nexus-phase08b3-final-rust-aff8fc88acad43aebe68938a6b80429d.log",
+      "clippyLog": "C:/Users/q5947/AppData/Local/Temp/nexus-phase08b3-final-clippy-ab5451a4c5b949b69da4f758489cb8cf.log"
+    },
+    "remainingIds": [
+      "A08-ENV-001",
+      "A08-RLS-001",
+      "A08-RLS-002",
+      "A08-RLS-003",
+      "A08-STO-008",
+      "A08-STO-009",
+      "A08-SYS-006",
+      "A08-TBX-001",
+      "A08-UX-001",
+      "A08-STO-006"
+    ],
+    "release": "Release Blocked",
+    "changedFilesAfterVerification": {
+      "README.md": "36848bb5977924119484babcd8a7e7b948586976e4219dd254c5e667fb847e3d",
+      "docs/app-manager.md": "98d1f3a25d6f462bde442c2321ada624bceec9aaf31b64a97d4686d09109eaf5",
+      "docs/audit/aurora-2.1-release-checklist.md": "b54f9d679c5ef26fa401ca1cb443da14c21b5e316b4f472b291af446be8020f8",
+      "docs/audit/aurora-2.1-stabilization-plan.md": "a1762a2166a2b3cdfd9a18c61bcc54afd2c8611ca447665248d28edac1acdd8b",
+      "docs/audit/phase-08b-3-report.md": "39f807c1cf81cb178f3aca6b129c6a6d15138111265ddcb6835cdf6b8530a292",
+      "docs/aurora-2.1-roadmap.md": "ecf07e961c442f1b334fd3ddea4bc8f372e95bd2cccc7d8fc132a1025fef1c65",
+      "docs/aurora-core.md": "156281eb7d9353a96da4494dc559e3ce0699929ef9eb73d7abde763ccf338727",
+      "docs/cleanup-center.md": "c3337c524359b3511640b10a7c1e90331de81ce69264dfd0fcf6b055cbb33da8",
+      "docs/diagnostic-engine.md": "9f00f42c807751da14bfa69c4c4b5d2a152ba81333ff94d7cf2eae26bb0f25af",
+      "docs/hardware-telemetry-security.md": "6b45ad87e6ca10e25fbd9c9ba018fe61445afafc0bb107af6d4fc1628c1a6a69",
+      "docs/network-intelligence.md": "88e71a5ff86488c128f4dcec11a86af93323a4696b8515c20fe1aaef6816dbf2",
+      "docs/process-intelligence.md": "2bf0dea4d069d3a4cd70e0cd620a970c3f48fb61d10d86e43fbaed4b223b2d2b",
+      "docs/services-manager.md": "748240144c93e29a08448c037ba8a94d03002ce8b668e61ff7f6f05577722f97",
+      "docs/storage-intelligence.md": "634901dd6def6a6454bb15bb8b042eb1860d38c4fd919295b8c2d566cdbb007b",
+      "docs/system-diagnostics.md": "b248f661c216256528060ab2f1055cd7a37218bea46fe270dc1c8e16341b1bd0",
+      "hwmon-sidecar/Program.cs": "1c22bbd8b29a318b96641f7e710f4e500e477e0f73983fc0237973f7d8428451",
+      "src-tauri/src/app_manager/inventory.rs": "eea636c36f94bc8f61aabdd2df0cd2643ef0e7db83ef4d184b7e66ccf8a1a44c",
+      "src-tauri/src/app_manager/inventory/windows_sources.rs": "18a5c5970be016fa7a1863f206c37c065d6880c6b25701ecf4c1a7ff0278d2b3",
+      "src-tauri/src/app_manager/mod.rs": "16a6bc135b8b09e9dd080f9a5dfb573f905f1d9dde5e4c75b5d142e74914d0f6",
+      "src-tauri/src/app_manager/snapshots.rs": "b321b508fd08d282b0a9d6a2d5807c640e3c042037ef5d58cffaaf3ab6a76ab2",
+      "src-tauri/src/aurora_core/history.rs": "3ea333261b9667e43eba6e629fbfd59e8c583ea899c23d87ff5cc2713012fff1",
+      "src-tauri/src/aurora_core/operations.rs": "d1922d23818da4cdc991ae7c4affd46ec63838c8723447da9c84915a2e293019",
+      "src-tauri/src/aurora_core/tests.rs": "b0af0ac1f677b579f45e1eca7ee7cff387329ef78f4151cce479dd564bb010f4",
+      "src-tauri/src/cleanup_center/categories.rs": "f9be737de8524204b71be0182148d9f3b1080d71bbb8116181f3306cbddb22a3",
+      "src-tauri/src/cleanup_center/inspectors.rs": "0221b4c8fc375cf65ab928da1e9e094a002a6cd02e8eef1ad642bd7cb3cbe27a",
+      "src-tauri/src/cleanup_center/mod.rs": "75004bfac6776eb64bf4ddd93b33b816f8c9dde7ba15ac0a5c282cbd6d4f7293",
+      "src-tauri/src/cleanup_center/windows_components.rs": "1512f7fa1c2640ab61eaf2ab225efc66766c657942261896a9984b6639d4de08",
+      "src-tauri/src/cleanup_fs.rs": "02acb4d00a479171a156b9455a4b911085d417c430028a7346b79b4d337e65a9",
+      "src-tauri/src/hwmon_protocol.rs": "43a5e32599f99e5b8f0ac2a2fbbbe5740a63829418598e117baf4a9ae7fcaee8",
+      "src-tauri/src/lib.rs": "96c30094da564d40a206ab3a4fcbbcf18f91442e02d76e5d855ded9fb30ffc82",
+      "src-tauri/src/net_optimizer.rs": "e0fb438d9d6df61c63a51d57439afc68d7edbbf0c7551e4ad47c76a231a20bae",
+      "src-tauri/src/network_intelligence/diagnostic_engine.rs": "57ef7efcfd881d3ea4b79f9bd6ae5afbed54100de26c226a568e31a636d0ac71",
+      "src-tauri/src/network_intelligence/network_diagnostics.rs": "77e6e5159580b10a5e3847116f0c9da4426729194f2b6f24bd57cd26d7fa1c82",
+      "src-tauri/src/network_intelligence/tls_inspector.rs": "ab294111976dd3f3e7d6b97a9634228555b262b005496a11f55f70d0af9fc77a",
+      "src-tauri/src/process_intelligence/background_load.rs": "f0601fefd1a34ddf1639e861094a40d7b48c9fd64ed79f9ed944abd51d3dead5",
+      "src-tauri/src/process_intelligence/mod.rs": "35ec5eea0bc7f915e05ca4b97cca5b456c8c4c5e3e405303470a72caeef3e3b6",
+      "src-tauri/src/process_intelligence/recording.rs": "d875e3f65347ed4aac0194021f5fc2ec194a60f958f756d85595b0792f76a7d6",
+      "src-tauri/src/services_manager/snapshots.rs": "52043ad6d64b25d61321870021f90bb119f4dd6f61b1ae167fdb77f8471add54",
+      "src-tauri/src/storage_index.rs": "a87caed97acef9a15ab6a6244c69b57fb5f4db44519051ca9d318f39d8eb1960",
+      "src-tauri/src/storage_intelligence/insights.rs": "76cf06fb3cb1b01e15694ebd09e6cb8750e25a944760f676687998cbc7210a9e",
+      "src-tauri/src/system_diagnostics/adapters.rs": "eaeac4c55f58b469421b6a02f1d3f978701632b90e4af366493027c9af6dedd7",
+      "src-tauri/src/system_diagnostics/contracts.rs": "32bf5d8b66dc3b670f569baabd4e04ac372c92f617b3bdadc39ada5d6236a568",
+      "src-tauri/src/system_diagnostics/engine.rs": "1e6d984a708fad9b936eb7c2fb091bac2ad7cdb8f73a8b8905c4f5621237d2d8",
+      "src-tauri/src/system_diagnostics/inventory.rs": "5607e709f02dbe32443216e3558be8779175e03d03b76e44e9b425a4d709af24",
+      "src-tauri/src/system_diagnostics/mod.rs": "1a6041c7e4387bbc2f4267521c4018db746d58f7248c214440be1cac4d5c7b30",
+      "src-tauri/src/system_diagnostics/pnp_quick.ps1": "13b11ea7bf1cbf25397be235f6cd3594ab9a8ef271a2160c10589c4a569a4eb3",
+      "src-tauri/src/system_diagnostics/providers.rs": "afac5e519843a6c850eb8f4e9f2b8ec2f381eb48c75c8c32f492a188a325a4c0",
+      "src-tauri/src/system_diagnostics/sensors.rs": "e4e5029bb8c8c60c3ac07bf9b720f0a47970d9a3efbc16ae6907bc6a76460954",
+      "src-tauri/src/system_diagnostics/smbios.rs": "a963a282783c27f9dca2d2dc0ce12ff5f1dd9c5af07d1db4400bd9122d2e7618",
+      "src-tauri/src/system_diagnostics/snapshots.rs": "a4e3a8975b53b20411a2821bd0e16201658347e3c497cda5b9d6099ea37613e2",
+      "src-tauri/src/telemetry.rs": "af23da111c4923637a46e5666c88e084f652c6b788ef13b18161d5eb2dcf7ec2",
+      "src/components/TrayHud.tsx": "a56f8b31a144b54afc2940e5be0b5a51ce0633986501bfa99f6d9b232463fbe5",
+      "src/components/modals/ArchiveCreatorModal.tsx": "b8a5e6ffdc64579c2aba29e0014943bacd6cbc3ca33b40348d25e40edc4e800a",
+      "src/components/modules/CleanupModule.tsx": "b810f07c8a643bd1372668abf3c44a36028fa9a28f659dc7a669e9cbfcae46e5",
+      "src/components/modules/DashboardModule.tsx": "c6b9b3351f80a784b85bbe9befbc91d3cec4dd86f2aa4d0c5ef7b830ff333527",
+      "src/components/modules/DropModule.tsx": "6e4cfa6c2adefe233249df9064e6bef05b6cd177fe5fe2e623dc6ec06baa6c2d",
+      "src/components/modules/HardwareModule.tsx": "7e6a4fb9592973fc63ea0481faadedf4de53c1635fd11c93d1cde99ff2a0a3af",
+      "src/components/modules/NetworkModule.tsx": "45b0f7ab22b92b665ea0a3dfc4090ef028b02a0a0deac67468bf4d32393b4672",
+      "src/components/modules/ProcessLoadPanel.tsx": "657d77bc09956648d37ea96d9105d346e098bc89f358e06a845487c3af4cdc9c",
+      "src/components/modules/ProcessModule.tsx": "5b9c481a39167f3ead55a146d6867c086a2e10f88da5419f60fdaab1fd3279ab",
+      "src/components/modules/StorageInsights.tsx": "83e772c3b23888fa99b9e1780cd85855e4094ff8509ca623f5b529c80260204b",
+      "src/components/modules/UnifiedDiagnostics.tsx": "a080fd6be4d3d243671818de6414beecc0049eb0b0c3ff16c2a0d4bc3fece580",
+      "src/hooks/useNexusController.tsx": "c2e12458ed69c85b74acef13337947c2f75e5ed671f295a05dbd271f6197c19d",
+      "src/hooks/useStorageScanner.ts": "623a82d8db0f38ef5ceb86e16830eb67b24f066b9b5b9fe2066371bb25ee2191",
+      "src/lib/metricsFormatters.ts": "c5912dad21948b4bb1f9718194c97376ba5b696023f2b28336b3eff1102424b7",
+      "src/lib/processIntelligence.ts": "fd7b8de7900d8ac9db9afd2224e36656eb041a4f48436749773dfe507c8670fb",
+      "src/lib/storageInsights.ts": "7899530402a273612a40cc0d138b1f0db4e2f5fb69e65f07d77cee84bb12a2f6",
+      "src/lib/studio.tsx": "8ce22625ddaa34de54fd9c74812b9856609ecbdadd57c4a02358ed5552038f5a",
+      "src/lib/unifiedDiagnostics.ts": "ad1aff550d25c0626fbbc7215ff41dd4bc3b30ee5250bc9789ac0dbf54ef299c",
+      "tests/hwmon/HwmonFixtures.csproj": "4123c38e219c10f43ec8d218cd1b6822dd83d0c339023a4e35d242b857669797",
+      "tests/hwmon/Program.cs": "f8a56dbb8d1f899c52c2585a43ab5560e05a59a40e250ec93aad26606ee19ab7",
+      "tests/storageInsights.test.ts": "e87ccb4c4e06f980d4a4e91818cc2259f471fc918e4eea36226f288b7445e084",
+      "tests/unifiedDiagnostics.test.ts": "fc7571e24f687dc89a0ed77b4db49da9c484ee2184330a15827bf006d4c7a049"
+    }
+  },
+  "phase08B4": {
+    "manifest": "C:/Users/q5947/Desktop/Nexus/aurora-phase08b4-prechange-2026-12-04-a59a0b0a0278/manifest.json",
+    "manifestSha256": "9979b68d10df7130c5d18717fafe9a8e22ff1bf0bfaddbc61ef5c99ecb30ad6b",
+    "finalManifest": "C:/Users/q5947/Desktop/Nexus/aurora-phase08b4-prechange-2026-12-04-a59a0b0a0278/final/manifest.json",
+    "sourceFilesVerifiedFrom08B3": 431,
+    "counts": {
+      "Mitigated": 1,
+      "Fixed in Code — Native Verification Pending": 5,
+      "remainingTotal": 4
+    },
+    "verification": {
+      "frontendTestsPassed": 73,
+      "rustTestsPassedUnique": 148,
+      "rustTestsPassedRuns": 150,
+      "optInSyntheticProfilesPassed": 2,
+      "qrGenerationFixturesPassed": 4,
+      "independentQrDecode": "ZXing-C++ exact UTF-8 for contact, Unicode, Wi-Fi and URL",
+      "chromiumHistoryViewportChecks": 120,
+      "browser": "Chromium 158; mocked IPC; History recovery, navigation, worker, TrayHud visibility and stale sample rejection",
+      "typeScript": "passed",
+      "viteBuild": "passed; standard production, no oversized chunk",
+      "cargoFmt": "passed",
+      "cargoCheckTestsLocked": "passed",
+      "clippyUniqueBefore": 96,
+      "clippyUniqueAfter": 96,
+      "gitDiffCheck": "passed",
+      "sidecarSourceChanged": false,
+      "nativeRustTestsStillOpenFrom08B3": 2,
+      "nativeWindowsAcceptance": "pending verified stand and production candidate"
+    },
+    "bundleBytes": {
+      "appRawBefore": 506647,
+      "appRawAfter": 332134,
+      "appGzipBefore": 147677,
+      "appGzipAfter": 104171,
+      "dashboardInitialRawBefore": 901026,
+      "dashboardInitialRawAfter": 713005,
+      "dashboardInitialGzipBefore": 259599,
+      "dashboardInitialGzipAfter": 212503
+    },
+    "remainingIds": [
+      "A08-ENV-001",
+      "A08-RLS-001",
+      "A08-RLS-002",
+      "A08-RLS-003"
+    ],
+    "release": "Release Blocked",
+    "changedFilesAfterVerification": {
+      "docs/audit/aurora-2.1-release-checklist.md": "58cefb663ec2c629838e7c5e45dd3f53ccd4fe63b3735276a256b0bad866af08",
+      "docs/audit/aurora-2.1-stabilization-plan.md": "92f50d133051d13d39bc282975ef196c832878dbca3ee6a50b22637fd8fd1ccd",
+      "docs/audit/phase-08b-4-performance.md": "d8ba8a49e81bef4c66a173ea677c93bc58bcbcb2ea6b1a2c74f1cb5fc43f22ba",
+      "docs/audit/phase-08b-4-report.md": "ddf92f80c65146ae593fff7b43bea67874b9769a42e859bdcf23dbca6174e2b6",
+      "docs/aurora-2.1-roadmap.md": "e98bc26557928d98ea1489c43aba41f47e44f3b359df6943253aed0c0d246d4e",
+      "docs/aurora-core.md": "d1c7f1907b046a4f39b94c87a5442d7e26f66fbaf31d5c9f4cda32b11ff8a0c3",
+      "docs/process-intelligence.md": "7e6523d5b52462eeb03166bb66aa266b4a99f6035ffd8814340adf0e910fc6f9",
+      "docs/storage-intelligence.md": "e83fdd1038ec391b89c403f277b3fd07e4be8799f5a7c201b8cfa52967d92ae0",
+      "docs/toolbox.md": "ca5b35a27f0efb1150cd2fea0883d7c10985a5c2fdaa58a7ca8e2e2ac2b388c5",
+      "docs/visual-ux.md": "58f4c2f9321e1c26bc48fadc40c266cbeffa0e4bb35387fba983cfba5bfd7a9e",
+      "src-tauri/src/aurora_core/history.rs": "538a847970c1f9090a28f173a18e02b85259e9ee9a0a107e3a2f930a75f517b8",
+      "src-tauri/src/lib.rs": "33813810b3c115c6a3117e5376b4a54417728a3849e0825bd35d184e19a28d21",
+      "src-tauri/src/storage_intelligence/archive_inspector.rs": "09905fa527e243351cc0fa695a52c99a87d585ed392be4dd97cd0488c3b8cdf6",
+      "src-tauri/src/storage_intelligence/duplicates.rs": "5dc5f1ba41aeb0aa7435777b177477b0fc0869cb104c8b4f6038740c93271d4b",
+      "src-tauri/src/storage_intelligence/file_commands.rs": "7759e965b5612815979a999ad89827446968eb8dded3ff3b01d510a88809ff5e",
+      "src-tauri/src/storage_intelligence/file_compare.rs": "3de2a6bd2e4d669e6d7a517e5d0c123d1e5ac9f7d48e85013d649d2e140f0a8e",
+      "src-tauri/src/storage_intelligence/files.rs": "5ccffce44e637e4834a353876e7d29fd727fca765967f27e9e937baf502a37d8",
+      "src-tauri/src/storage_intelligence/hashing.rs": "b5e626145f4263e4affb8cc24636c95705e17339bc7d0d44073df67052f16437",
+      "src-tauri/src/storage_intelligence/image_commands.rs": "92fe274d51e1de0b5b5333b89a3729767a0d3302471b04674eb3ffd7a4ef9318",
+      "src-tauri/src/storage_intelligence/insights.rs": "e85fcf97272c1b70cd1396e2c1907beaddf0b35b2c031429e0f363f335a99453",
+      "src-tauri/src/storage_intelligence/mod.rs": "a5e20802824010b03d026c3455195a40acd620d748e0b2226f5a290204a96555",
+      "src-tauri/src/storage_intelligence/similar_images.rs": "496209430a81cfb97aedc584cdeb9362e82f3efb45165d3301883d6a89cc29ea",
+      "src-tauri/src/storage_intelligence/text_diff.rs": "f9b8c09852d5edfdaa8d1add63bf5ebc4f23c80988a31407787743570cdb4a81",
+      "src-tauri/src/toolbox.rs": "5f869b359c67e8ecde4da5744848ca33439c893f97b1114ea269695ab8d85cb1",
+      "src/App.tsx": "18c8d477e69cf09b92779a0ba11da892563d18bc890777ea300c2a439635c85e",
+      "src/components/TrayHud.tsx": "dcb07a9ddf1a62caa999b2eaa7c91e9ea53adea3a9b579b96d2667a30b140a9a",
+      "src/components/modules/HistoryModule.tsx": "23884733bb44a3ece987388c2e3465e88e47770aaf20c428dd4f93cff5a9ef71",
+      "src/components/modules/ProcessHistoryPanel.tsx": "c04df17647a249dde601746175f409190e4f7dd7807319af1ea4f9c8c7faec4c",
+      "src/components/modules/ProcessLoadPanel.tsx": "7ec83643499e1548ef4dc94c7dcc967251aaaf2f2afe0b1740db56cc95c6f2fc",
+      "src/components/modules/ProcessModule.tsx": "233b8af89919ada1ebc4ebf797297486f8aaed8cfd6d2273e20373eee6935711",
+      "src/components/modules/ProcessRecordings.tsx": "7bc24d46de927ca7040e6fa587175b8cc39773e99edad028810f0ec2f9221465",
+      "src/components/modules/StorageFileCompare.tsx": "15f19d886601552b81bad1baf2cf3e1b6a8d62a0a4fca8700e99bec7d8199915",
+      "src/components/modules/StorageModule.tsx": "98e6bc7ab3b0736d4a819d87cc2cfc249b9233745c2d281ac93e0e43e960e616",
+      "src/components/shell/navigation.ts": "b2cdb3d95510f42f07aa73e2601c2a031d9c84edfe7a8ebbfcffefe32bed1c49",
+      "src/components/toolbox/shared.tsx": "e85504423ab5e270be61f62ea2e3bbaf54bf1f2c426398aa62e631e4d33a071f",
+      "src/hooks/useNexusController.tsx": "16d7322c0800f3cea7779ab150c659292a6465b27c955f7ea4832604aa219dfa",
+      "src/hooks/useStartupManager.ts": "59dfde271ee554edb7d89944a6810c3106f3d3bf36e9b0b0e3265b5d8d563881",
+      "src/lib/toolbox/privacy.ts": "aee8dd2c03fdef23fd089273dec30396b9c6de094101521b1a45df2838154ca9",
+      "tests/qa/phase08b4-browser.mjs": "31a1a62182015f5b5ca55a955ed12ecb72157fa5f7605e5b08ad4e827c983a16",
+      "tests/toolbox.test.ts": "4195cec583ba08dfe1fe3562b6907eb72629b20d8897c3cc9849e07377c0ab6a"
+    }
+  },
+  "phase08B5": {
+    "manifest": "C:/Users/q5947/Desktop/Nexus/aurora-phase08b5-prechange-2026-12-04-891eec8483df/manifest.json",
+    "manifestSha256": "12e64b72016c19986371ccaf31513f36ece0b31f37d942cbe5df9a7b2e5c1942",
+    "finalManifest": "C:/Users/q5947/Desktop/Nexus/aurora-phase08b5-prechange-2026-12-04-891eec8483df/final/manifest.json",
+    "sourceFilesVerifiedFrom08B4": 434,
+    "originalAuditSha256": "524936589e1a2ef6b6f98a22cfb7b266983520082b20b85ba276b86431e0de81",
+    "reconciliation": {
+      "total": 55,
+      "reviewed": 55,
+      "previousRecordsPreserved": 51,
+      "historicalJoin": "findings.id joins aurora-2.1-findings.json by exact ID",
+      "requiredFields": [
+        "changes",
+        "regressionTest",
+        "verification",
+        "residualRisk",
+        "nativeVerification",
+        "status"
+      ],
+      "priorityDifferences": 0,
+      "missingIds": [],
+      "duplicatedIds": []
+    },
+    "blockedIds": [
+      "A08-ENV-001"
+    ],
+    "remainingUnknown": [],
+    "verification": {
+      "frontendTestsPassed": 74,
+      "rustTestsPassedUnique": 150,
+      "rustTestsPassedRuns": 152,
+      "managedFixturePassed": true,
+      "dotnetSdk": "10.0.404",
+      "browser": "Chromium 158 with mock Tauri IPC; 120 layout combinations, lazy modules and TrayHud",
+      "clippyUnique": 96,
+      "npmAuditMatches": 0,
+      "osvResults": {
+        "npm": 0,
+        "NuGet": 0,
+        "cratesAffectedPackages": 7,
+        "WindowsRuntimeMatchedPackages": 1,
+        "WindowsRuntimeApplicable": 0
+      },
+      "remoteWorkflow": "pending",
+      "nativeAcceptances": "pending",
+      "installerBuilt": false,
+      "nativeExeBuiltNoBundle": true,
+      "nativeExeAuthenticode": "NotSigned",
+      "nativeExeSha256": "6d5c2f3718a89ef2bdc2422100f6b332aad71cdf7063ffb1cead31b5a876e489",
+      "frontendReproducibleFiles": 49,
+      "sidecarReproducibleFiles": 202,
+      "sidecarResourceCopiesVerified": true,
+      "gitDiffCheck": "passed"
+    },
+    "stabilization": "All 55 findings reviewed; one environment blocker remains",
+    "release": "Release Blocked",
+    "nextPhase": "08C awaits a separate start and verified admission evidence",
+    "changedFilesAfterVerification": {
+      ".github/workflows/ci.yml": "e157f12c1a67795e14e7be7f0828b6eceee255314373d562415ee9cdd32b6127",
+      ".gitignore": "bad6ba9947008fa5c6eb577d1682ed1ed5fca0a1816746d878fe3ef1bb51dcec",
+      "README.md": "e7f4194ebb9e1fb87a0fd9e5726b5f51c4b3af171286eb74e3b5b415ee09f0a0",
+      "docs/audit/aurora-2.1-build-manifest.json": "e0bd80c07925d5b52bbe3031fa1d83da0fb9ebb4c6514299d6b04a8808d94ea4",
+      "docs/audit/aurora-2.1-native-acceptance-matrix.md": "facd25f99fac84454c3f889cb306ac0fce69490cb7e170968507530e3a87e2c1",
+      "docs/audit/aurora-2.1-release-checklist.md": "a03bd6ad4fa9e04d21f1ae20bb918e22c70f8cf247f04be5f5dda6b6c3df00d1",
+      "docs/audit/aurora-2.1-release-scope.md": "9c1b50a99cf568f471f0db36b020d4c4707503b444571321e1e5f4804f140fbe",
+      "docs/audit/aurora-2.1-stabilization-plan.md": "4d5eea2f10714a7dda682c35899dfe93bb55f8d610508f6712563594d9c99f2b",
+      "docs/audit/aurora-2.1-stabilization-summary.md": "95d27dd0568616b3783c91ced4496eb4b3056fbcd7e6a16332e111233f5daf6d",
+      "docs/audit/phase-08b-5-report.md": "a495286b5461743e3f07c28f4c0f240cb66b4e6c1589e9cf29b4c50f14b0d54b",
+      "docs/aurora-2.1-roadmap.md": "5398c905634010808c57d92618f5adbc84569a1958e1183224e253087b0e17a2",
+      "docs/releases/aurora-2.1.0-draft.md": "1e799e5e58d86c870ff40af25a7aa3b7b7fb0253502bede1ec9edd3b320af42b",
+      "global.json": "1611fd8a78391a91ae11893b73f5eb4ab1ba64787a6d492d025a2ca5767de380",
+      "hwmon-sidecar/ensure-published.mjs": "7e8af2df94955c94e30dc80992f4c3a4662b2fb2892d3914e5a3b807322bb722",
+      "hwmon-sidecar/nexus-hwmon.csproj": "a00537c892db736e083682c08ab31f77afcb8a4ba7dcb7899a95d33afaf7463c",
+      "hwmon-sidecar/packages.lock.json": "515287f65de52ab682e31d3839de077ae0a796c898b661231b20f78f3bf924e5",
+      "index.html": "9e5ea1a7521ee699f58b9582cb1cc3f15b8b303eaa4cd48e5076fb9a77b71a82",
+      "package-lock.json": "18e6bb96a59398d621bb412f76373f2403b6d95d8201ef474cc8926462603ab1",
+      "package.json": "e8a25a1c7eec0cd566fdc18e95869063ab24b83bd440bea73bd313352e39cd5b",
+      "scripts/check-release-version.mjs": "35b801d5b683b664d621edbc3020b98b2956bdceac5651957724713c45be006a",
+      "src-tauri/Cargo.lock": "a8f735aeb09aebde8111aae55f23d2a14cde1ac4c9494835ff7b0ed80697f8b5",
+      "src-tauri/Cargo.toml": "b92d76774dd65989f8ca9c2c567761ca62411adfed7e8896e0f0dbb3b12791e0",
+      "src-tauri/tauri.conf.json": "e8046022e0faea0e109cca724fffcb884f2a7778151fb357432d9cb519137f91",
+      "src/App.css": "2a3f27f54ffe51970e83c1c406694ac1cfc4fe77e4a4816f69a625bd4dc77427",
+      "src/App.tsx": "f23d96ac4abb664b2f4bd5644b57c00d7fd203236834cbf87d2ad0868889d340",
+      "src/AuroraShell.css": "5b838b38e956a20569bb11676f88ab6a6c357acfc1fb9473f300dd6c82084c16",
+      "src/AuroraTheme.css": "c5aeed316ccea39fb8b94f5b9f7fd7c4de45e5ac6a88f155e64c308525091ed6",
+      "src/components/TrayHud.tsx": "f5783c3fa0d14582e2985e1db3cfe64c195d76538087890bf31f16bbda55915c",
+      "src/components/modules/DashboardAurora.css": "ec8035e3277474b91bd61c4b592e928ae2deb3ac091b2f5b2d26f32a35b7d2d9",
+      "src/components/modules/SettingsModule.tsx": "24d0bb05505c3b186030ed2adb423b54507f8071731b8cef235fd7b7af7a2b9d",
+      "src/components/shell/Sidebar.tsx": "a133eb02d607ceef845a92ad81409f42dc0a8a7a1b714641203fa17d34f513e0",
+      "tests/releaseResources.test.ts": "6a70a8b209ceb19dc138f58b44c96e5167f0f697ad9ffee74de7b4bce6c9223e",
+      "vite.config.ts": "25cdddfe30dce4fa1c78af3204d915dbdbafc8a0d3e55f91108b8fcc54c8aab1"
+    }
+  },
+  "phase08C1": {
+    "manifest": "C:/Users/q5947/Desktop/Nexus/aurora-phase08c1-prechange-2026-12-06-rc1/manifest.json",
+    "manifestSha256": "70f921fb9ec68ce29daac8cc76b9f093ea900f56e3852d4e7a3da1134f1a081c",
+    "finalManifest": "C:/Users/q5947/Desktop/Nexus/aurora-phase08c1-prechange-2026-12-06-rc1/final/manifest.json",
+    "filesVerifiedFrom08B5": 444,
+    "nativeExecutableSha256": "525fcff32a28cf26fc8dc43fcb7784d18118558d0db980ce0c458d4ec4834c56",
+    "nativeExecutableAuthenticode": "NotSigned",
+    "findingsPreserved": 55,
+    "env001": "Blocked",
+    "WIN-01": "Blocked",
+    "WIN-02": "Blocked",
+    "CI": "Pending",
+    "newIssueIds": [
+      "RC-001",
+      "RC-002"
+    ],
+    "verification": {
+      "isolatedCleanNpmCi": true,
+      "TauriNoBundleRelease": true,
+      "systemWebView2": true,
+      "systemDotnetRequiredForSelfContainedSidecar": false,
+      "provisionalWebViewInstallMode": "Tauri default downloadBootstrapper when needed; installer validation in 08C.4",
+      "installerBuilt": false,
+      "nativeExecutableRun": false,
+      "remoteCI": "Pending",
+      "WIN-01": "Blocked",
+      "WIN-02": "Blocked",
+      "frontendTests": 74,
+      "targetedRustUnique": 150,
+      "targetedRustExecutions": 152,
+      "clippyUnique": 96,
+      "managedSidecarPassed": true
+    },
+    "release": "Release Blocked"
+  },
+  "phase08C1A": {
+    "phase": "08C.1A",
+    "baselineFileCount": 451,
+    "historicalFindingsPreserved": 55,
+    "backupManifest": "C:/Users/q5947/Desktop/Nexus/aurora-phase08c1a-prechange-rc2/manifest.json",
+    "backupManifestSha256": "73a39df77ae59c717365468ec7bd94fdf35b6bfba77d977c0c99d829309af13c",
+    "candidate": "RC2",
+    "candidateManifest": "docs/audit/aurora-2.1-rc2-manifest.json",
+    "finalWorkspaceManifest": "C:/Users/q5947/Desktop/Nexus/aurora-phase08c1a-prechange-rc2/final/manifest.json",
+    "separateFindings": [
+      {
+        "id": "RC-003",
+        "priority": "P2",
+        "status": "Fixed in Code — Native Verification Pending",
+        "problem": "Восстановление существующего Run оставляло одинаковую резервную запись, а отключение отклоняло любую резервную запись с тем же именем.",
+        "evidence": "Старый и текущий форматы Run, shared transaction planner, синтетические 20 циклов с перезапусками, повтор, два потока и отказ при изменении данных.",
+        "changes": [
+          "src-tauri/src/lib.rs",
+          "src-tauri/src/startup.rs",
+          "src-tauri/src/startup/tests.rs"
+        ],
+        "remaining": "Нативные MGT-03 и INST-02 в отдельном профиле, включая права и StartupApproved."
+      },
+      {
+        "id": "RC-004",
+        "priority": "P3",
+        "status": "Fixed in Code — Native Verification Pending",
+        "problem": "Startup Manager показывал универсальную иконку, поскольку механизм Process Explorer принимал только известные запущенные процессы.",
+        "evidence": "Тест чтения иконки из отключённого PE и проверка кавычек, Unicode, LNK StringData, локального источника, fallback и кеша. Chromium проверяет задержанный IPC.",
+        "changes": [
+          "src-tauri/src/startup.rs",
+          "src-tauri/src/storage_intelligence/pe_metadata.rs",
+          "src-tauri/permissions/window-roles.toml",
+          "src/hooks/useStartupVisuals.ts",
+          "src/components/modules/StartupModule.tsx"
+        ],
+        "remaining": "Нативное отображение WebView2, DPI, реальные ярлыки и иконки на согласованном стенде."
+      },
+      {
+        "id": "RC-005",
+        "priority": "P3",
+        "status": "Fixed in Code — Native Verification Pending",
+        "problem": "Боковая панель RC1 показывала захардкоженную версию 2.0 при версии 2.1.0 в манифестах.",
+        "evidence": "Боковая панель использует npm-версию, проверяется в Chromium.",
+        "changes": [
+          "src/components/shell/Sidebar.tsx"
+        ],
+        "remaining": "Сверка видимой версии установленного кандидата в INST-02."
+      }
+    ],
+    "A08-ENV-001": "Blocked",
+    "WIN-01": "Blocked",
+    "WIN-02": "Blocked",
+    "CI": "Pending",
+    "Release Status": "Release Blocked"
+  }
+}

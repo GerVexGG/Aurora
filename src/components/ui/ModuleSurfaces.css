@@ -64,9 +64,11 @@
 .avs-scan-welcome > svg, .avs-cleanup-welcome > svg { flex:none; color:#87dedc; }
 .avs-storage .aurora-treemap-tile { box-shadow:inset 0 1px #ffffff19; }
 .avs-storage .aurora-treemap-tile[aria-pressed="true"] { outline:2px solid #baf7fb; outline-offset:-3px; }
-.avs-startup-controls { display:flex; flex-wrap:wrap; gap:.5rem; align-items:center; padding:.65rem; border:1px solid #829bd339; border-radius:12px; background:#101b2d; }
+.avs-startup-controls { display:flex; flex-wrap:wrap; gap:.5rem; align-items:center; padding:.65rem; border:1px solid var(--nexus-line); border-radius:12px; background:var(--nexus-surface); }
 .avs-startup-controls input, .avs-sort { min-height:34px; }
 .avs-sort { max-width:100%; padding:.35rem .5rem; border:1px solid #8598bd50; border-radius:7px; font-size:.74rem; background:#0e192b; color:#d5dff1; }
+.avs-startup-controls .avs-sort { border-color:var(--nexus-line); background:var(--nexus-raised); color:var(--nexus-text); }
+.avs-startup-controls button[aria-pressed="true"] { color:var(--nexus-text); background:var(--aurora-selected); border-color:var(--nexus-accent); }
 .avs-cleanup-total { display:flex; gap:.6rem 1rem; flex-wrap:wrap; align-items:center; justify-content:space-between; padding:1rem; }
 .avs-cleanup-total strong { color:#a8efdf; font-size:1.4rem; font-variant-numeric:tabular-nums; }
 .avs-cleanup .avs-category:has(input:checked) { background:#72d4d40c; box-shadow:inset 2px 0 #75cdd0; }
@@ -180,8 +182,8 @@ html[data-aurora-effects="reduced"] .avs-module :is(.avs-module-symbol,.avs-netw
 .avs-drop-station { min-height:213px; justify-content:center; }
 .avs-startup-index { display:flex; flex-wrap:wrap; gap:4px; padding:9px; }
 .avs-startup-index h2 { align-self:center; margin-inline:5px; font-size:13px; font-weight:650; }
-.avs-startup-index button { padding:7px 8px; border-radius:8px; color:#bbcbe7; text-align:left; overflow-wrap:anywhere; cursor:pointer; }
-.avs-startup-index button:hover, .avs-startup-index button[aria-pressed="true"] { background:#284265; color:#ebf1fd; }
+.avs-startup-index button { padding:7px 8px; border-radius:8px; color:var(--nexus-muted); text-align:left; overflow-wrap:anywhere; cursor:pointer; }
+.avs-startup-index button:hover, .avs-startup-index button[aria-pressed="true"] { background:var(--aurora-selected); color:var(--nexus-text); }
 .avs-startup-entries { min-width:0; display:grid; gap:11px; }
 @container (min-width:625px) {
   .avs-cleanup-workspace { grid-template-columns:minmax(0,1fr) 205px; }

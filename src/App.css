@@ -1,4 +1,6 @@
-@import "tailwindcss";
+@import "tailwindcss" source(none);
+@source "./";
+@source "../index.html";
 
 :root {
   color-scheme: dark;
@@ -29,6 +31,13 @@
 }
 
 @theme inline {
+  --color-aurora-surface:var(--nexus-surface);
+  --color-aurora-text:var(--nexus-text);
+  --color-aurora-accent:var(--nexus-accent);
+  --color-aurora-muted:var(--nexus-muted);
+  --color-aurora-success:var(--aurora-success);
+  --color-aurora-warning:var(--aurora-warning);
+  --color-aurora-error:var(--aurora-error);
   --font-sans: var(--nexus-ui-font);
   --font-mono: var(--nexus-mono-font);
 }

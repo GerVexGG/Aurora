@@ -27,9 +27,13 @@ test("hardware criteria count unavailable and stale independently from fresh war
   assert.equal(unknown.evaluated, 0);
 });
 
-test("CPU package availability distinguishes HVCI configuration from a confirmed driver block", () => {
-  const live = { sample: true, online: true, hvciConfigured: true, elevated: false, driverBlocked: false };
-  assert.match(cpuPackageUnavailableReason(live), /включена в настройках Windows/);
+test("CPU package reports the observed provider failure and preserves unknown readings", () => {
+  const live = { sample: true, online: true, driverBlocked: false };
+  assert.match(cpuPackageUnavailableReason(live), /не вернул достоверное показание/);
+  assert.match(cpuPackageUnavailableReason({ ...live, reason: "pawnio_not_installed" }), /PawnIO не установлен/);
+  assert.match(cpuPackageUnavailableReason({ ...live, reason: "pawnio_access_denied" }), /отказала текущему процессу в доступе/);
+  assert.match(cpuPackageUnavailableReason({ ...live, reason: "pawnio_blocked" }), /заблокировала загрузку драйвера PawnIO/);
+  assert.match(cpuPackageUnavailableReason({ ...live, reason: "pawnio_device_unavailable" }), /Устройство PawnIO недоступно/);
   assert.match(cpuPackageUnavailableReason({ ...live, driverBlocked: true }), /заблокировала драйвер/);
   assert.match(cpuPackageUnavailableReason({ ...live, online: false }), /Служба датчиков недоступна/);
   const check = { name: "CPU", limit: 85, direction: "maximum" as const, unit: "°C" };

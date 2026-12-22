@@ -1,9 +1,9 @@
 import { useWorkspaceState } from "../../hooks/useWorkspaceState";
 import { ModuleHeader } from "../ui/ModuleHeader";
 import { useMemo, useState } from "react";
+import { workspaceEntrance } from "../../lib/auroraMotion";
 import { motion } from "framer-motion";
 import {
-  AlertTriangle,
   AppWindow,
   FolderOpen,
   RefreshCw,
@@ -15,6 +15,7 @@ import {
 import { type StartupItem } from "../../lib/studio";
 import type { NexusController } from "../../hooks/useNexusController";
 import { UtilityConfirmDialog } from "../ui/UtilityConfirmDialog";
+import { useStartupVisuals, type StartupVisual } from "../../hooks/useStartupVisuals";
 
 export function StartupModule({ c }: { c: NexusController }) {
   const {
@@ -24,7 +25,9 @@ export function StartupModule({ c }: { c: NexusController }) {
     setStartupFilter: setStatusFilter,
     startupLoading,
     startupPendingId,
+    startupRevision,
     startupError,
+    startupNotice,
     fetchStartupItems,
     handleToggleStartup,
     handleRemoveStartup,
@@ -42,6 +45,7 @@ export function StartupModule({ c }: { c: NexusController }) {
   const effectiveSource = sources.includes(source) ? source : "";
 
   const [pendingDelete, setPendingDelete] = useState<StartupItem | null>(null);
+  const [selected, setSelected] = useState<string | null>(null);
   const phantomCount = useMemo(
     () => startupItems.filter((item) => item.phantom).length,
     [startupItems]
@@ -61,6 +65,7 @@ export function StartupModule({ c }: { c: NexusController }) {
     return order === "default" ? filtered : [...filtered].sort((a, b) =>
       a[order].localeCompare(b[order], "ru", { sensitivity: "base" }) || a.name.localeCompare(b.name, "ru"));
   }, [filteredStartupItems, phantomsOnly, order, effectiveSource]);
+  const { list, visualFor } = useStartupVisuals(visibleItems, startupRevision);
 
   const searchActive = startupSearch.trim().length > 0 || statusFilter !== "all" || phantomsOnly || effectiveSource !== "";
   const canManage = !startupLoading && startupPendingId === null;
@@ -74,10 +79,7 @@ export function StartupModule({ c }: { c: NexusController }) {
   return (
     <motion.div
       key="startup"
-      initial={{ opacity: 0, y: 6 }}
-      animate={{ opacity: 1, y: 0 }}
-      exit={{ opacity: 0, y: -4 }}
-      transition={{ duration: 0.16, ease: "easeOut" }}
+      {...workspaceEntrance()}
       className="avs-module avs-startup w-full space-y-4"
     >
       <ModuleHeader module="startup"
@@ -177,6 +179,7 @@ export function StartupModule({ c }: { c: NexusController }) {
           {startupError}
         </div>
       )}
+      {startupNotice && <div role="status" className="px-4 py-2 text-sm text-[#a0adbb]">{startupNotice}</div>}
 
       {visibleItems.length === 0 ? (
         <div role={startupLoading ? "status" : undefined} className="nexus-empty flex flex-col items-center px-6 py-12 text-center">
@@ -223,11 +226,14 @@ export function StartupModule({ c }: { c: NexusController }) {
             <div className="col-span-2">Состояние</div>
             <div className="col-span-2 text-right">Управление</div>
           </div>
-          <div className="divide-y divide-[#202B38]/60">
+          <div ref={list} className="divide-y divide-[#202B38]/60">
             {visibleItems.map((item) => (
               <StartupRow
                 key={item.id}
                 item={item}
+                visual={visualFor(item)}
+                selected={selected === item.id}
+                select={() => setSelected(item.id)}
                 busy={!canManage}
                 pending={startupPendingId === item.id}
                 onOpen={() => void handleOpenItemLocation(item)}
@@ -262,6 +268,9 @@ export function StartupModule({ c }: { c: NexusController }) {
 
 function StartupRow({
   item,
+  visual,
+  selected,
+  select,
   onOpen,
   onToggle,
   onRemove,
@@ -269,6 +278,9 @@ function StartupRow({
   pending,
 }: {
   item: StartupItem;
+  visual: StartupVisual;
+  selected: boolean;
+  select: () => void;
   onOpen: () => void;
   onToggle: () => void;
   onRemove: () => void;
@@ -284,7 +296,8 @@ function StartupRow({
       item.id.startsWith("msix|"));
 
   return (
-    <div className="flex flex-col gap-3 px-4 py-3 transition-colors hover:bg-[#151C26]/50 sm:grid sm:grid-cols-12 sm:items-center">
+    <div data-startup-id={item.id} data-selected={selected || undefined} onFocus={select} onClick={select}
+      className="flex flex-col gap-3 px-4 py-3 transition-colors hover:bg-[#151C26]/50 data-[selected=true]:bg-[var(--nexus-surface)] sm:grid sm:grid-cols-12 sm:items-center">
       <div className="flex min-w-0 items-center gap-3 sm:col-span-6">
         <div
           className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border ${
@@ -293,7 +306,8 @@ function StartupRow({
               : "border-rose-500/35 bg-rose-500/12 text-rose-300"
           }`}
         >
-          {item.file_exists ? <AppWindow size={16} /> : <AlertTriangle size={16} />}
+          {visual.icon ? <img alt="" width={28} height={28} src={`data:image/png;base64,${visual.icon}`} />
+            : <AppWindow size={20} aria-hidden="true" />}
         </div>
         <div className="min-w-0 flex-1">
           <div className="flex min-w-0 items-center gap-2">
@@ -313,6 +327,8 @@ function StartupRow({
           <div className="mt-0.5 truncate text-xs text-[#8292A3]" title={path}>
             <span className="font-mono text-[11px]">{path}</span>
           </div>
+          {visual.company && <div className="truncate text-xs text-[#8292A3]"
+            title="Из метаданных файла. Цифровая подпись здесь не проверялась.">{visual.company}</div>}
         </div>
       </div>
 

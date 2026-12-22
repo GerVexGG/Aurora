@@ -31,3 +31,6 @@ src-tauri/hwmon-sidecar/bin/
 src-tauri/hwmon-sidecar/obj/
 hwmon-sidecar/bin/
 hwmon-sidecar/obj/
+/src-tauri/hwmon/
+/src-tauri/.hwmon-staging-*/
+/src-tauri/.hwmon-publish-lock/

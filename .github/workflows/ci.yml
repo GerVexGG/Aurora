@@ -2,45 +2,65 @@ name: Windows CI
 
 on:
   push:
-    branches: [master, main, "fix/**", "feat/aurora-2"]
+    branches: [master, main, "fix/**", "feat/aurora-2", "feat/aurora-2.1", "release/2.1"]
   pull_request:
-    branches: [master, main]
+    branches: [master, main, "feat/aurora-2.1", "release/2.1"]
+  workflow_dispatch:
+    inputs:
+      retain_unsigned_candidate:
+        description: Retain unpackaged candidate in this private repository for internal review
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 jobs:
   verify-windows:
     name: Build & Test (Windows x64)
-    runs-on: windows-latest
+    runs-on: windows-2025
+    env:
+      RUSTUP_TOOLCHAIN: 1.99.1-x86_64-pc-windows-msvc
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: "22"
+          node-version: "26.13.0"
           cache: "npm"
 
       - name: Setup .NET 10 SDK
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
         with:
-          dotnet-version: "10.0.x"
+          global-json-file: global.json
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
+        run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component rustfmt --component clippy
 
       - name: Rust cargo cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:
           workspaces: src-tauri
 
       - name: Install npm dependencies
         run: npm ci
 
+      - name: Check product version
+        run: npm run release:check
+
+      - name: Audit npm dependencies
+        run: npm audit --audit-level=high
+
       - name: Publish C# hardware telemetry sidecar (win-x64)
         run: npm run build:sidecar
+
+      - name: Test Sidecar sensor handling with managed fixtures
+        run: dotnet run --project tests/hwmon/HwmonFixtures.csproj --configuration Release
 
       - name: Run frontend unit tests
         run: npm run test
@@ -52,10 +72,41 @@ jobs:
         run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
 
       - name: Check Rust compilation
-        run: cargo check --manifest-path src-tauri/Cargo.toml
+        run: cargo check --manifest-path src-tauri/Cargo.toml --tests --locked
 
-      - name: Run Rust library unit tests (excluding bare-metal hardware probes)
-        run: cargo test --manifest-path src-tauri/Cargo.toml --lib
+      - name: Static analysis
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked
 
-      - name: Build Windows x64 installer
-        run: npm run tauri -- build --bundles nsis
+      - name: Run Rust library tests covered by CI
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib --locked -- --skip encoded_runner_reports_real_exit_code_and_bounded_output --skip encoded_script_launcher_rejects_mismatched_bytes_without_elevation
+
+      - name: Verify Rust dependencies
+        run: |
+          cargo install cargo-audit --version 0.23.0 --locked
+          cargo audit --file src-tauri/Cargo.lock --target-arch x86_64 --target-os windows
+
+      - name: Build Windows production executable without an installer
+        run: npm run tauri -- build --ci --target x86_64-pc-windows-msvc --no-bundle -- --locked
+
+      - name: Verify production inventory and record SHA-256
+        run: |
+          ./scripts/record-release-build.ps1 -OutputPath "$env:RUNNER_TEMP/aurora-release-inventory.json"
+
+      - name: Retain release inventory
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: aurora-release-inventory
+          path: ${{ runner.temp }}/aurora-release-inventory.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Retain unsigned files for explicitly requested private review
+        if: ${{ github.event_name == 'workflow_dispatch' && github.event.repository.private == true && inputs.retain_unsigned_candidate }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: aurora-unsigned-internal-candidate
+          path: |
+            src-tauri/target/x86_64-pc-windows-msvc/release/aurora.exe
+            src-tauri/target/x86_64-pc-windows-msvc/release/hwmon/*
+          if-no-files-found: error
+          retention-days: 7

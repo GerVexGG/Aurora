@@ -5,6 +5,7 @@ import tailwindcss from "@tailwindcss/vite";
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   clearScreen: false,
+  publicDir: false,
   optimizeDeps: {
     entries: ["index.html"],
   },

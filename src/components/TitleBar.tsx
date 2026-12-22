@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { ArrowLeft, ArrowRight, ChevronRight, Copy, Minus, PanelsTopLeft, Search, Shield, ShieldCheck, Square, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, ChevronRight, CircleHelp, Copy, Minus, PanelsTopLeft, Search, Shield, ShieldCheck, Square, X } from "lucide-react";
 
 interface TitleBarProps {
   group: string;
@@ -12,12 +12,14 @@ interface TitleBarProps {
   onMinimize: () => void;
   onHideToTray: () => void;
   onFindModule: () => void;
+  onHelp: () => void;
+  operationsIndicator: ReactNode;
   canGoBack: boolean;
   canGoForward: boolean;
   onNavigate: (direction: -1 | 1) => void;
 }
 
-export function TitleBar({ group, label, isElevatedAdmin, adminError, onRestartAsAdmin, onToggleMaximize, onMinimize, onHideToTray, onFindModule, canGoBack, canGoForward, onNavigate }: TitleBarProps) {
+export function TitleBar({ group, label, isElevatedAdmin, adminError, onRestartAsAdmin, onToggleMaximize, onMinimize, onHideToTray, onFindModule, onHelp, operationsIndicator, canGoBack, canGoForward, onNavigate }: TitleBarProps) {
   const [maximized, setMaximized] = useState(false);
   useEffect(() => {
     const win = getCurrentWindow();
@@ -44,9 +46,11 @@ export function TitleBar({ group, label, isElevatedAdmin, adminError, onRestartA
     <button type="button" className="av-search" onClick={onFindModule} title="Найти раздел (Ctrl+K)" aria-label="Найти раздел" aria-keyshortcuts="Control+k">
       <Search size={14}/><kbd>Ctrl K</kbd>
     </button>
+    <button type="button" className="av-search av-help-button" aria-label="Справка по разделу" title="Справка по разделу" onClick={event=>{event.currentTarget.focus();onHelp();}}><CircleHelp size={15}/></button>
+    {operationsIndicator}
     {isElevatedAdmin
-      ? <span className="av-privilege"><ShieldCheck size={14}/> Администратор</span>
-      : <button type="button" className="av-privilege" onClick={onRestartAsAdmin} title="Перезапустить AURORA с правами администратора"><Shield size={14}/> Запуск от администратора</button>}
+      ? <span className="av-privilege"><ShieldCheck size={14}/><span>Администратор</span></span>
+      : <button type="button" className="av-privilege" onClick={onRestartAsAdmin} title="Перезапустить AURORA с правами администратора"><Shield size={14}/><span>Запуск от администратора</span></button>}
     <div className="av-caption">
       <button type="button" onClick={onMinimize} title="Свернуть" aria-label="Свернуть"><Minus size={14}/></button>
       <button type="button" onClick={onToggleMaximize} title={sizeLabel} aria-label={sizeLabel}>{maximized ? <Copy size={12}/> : <Square size={12}/>}</button>

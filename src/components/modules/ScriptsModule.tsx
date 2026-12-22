@@ -1,6 +1,7 @@
 import { ModuleHeader } from "../ui/ModuleHeader";
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { workspaceEntrance } from "../../lib/auroraMotion";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   Check,
@@ -351,10 +352,7 @@ export function ScriptsModule() {
     <>
       <motion.div
         key="scripts"
-        initial={{ opacity: 0, y: 6 }}
-        animate={{ opacity: 1, y: 0 }}
-        exit={{ opacity: 0, y: -4 }}
-        transition={{ duration: 0.16, ease: "easeOut" }}
+        {...workspaceEntrance()}
         className="avs-module avs-scripts w-full space-y-4"
       >
         <ModuleHeader module="scripts"

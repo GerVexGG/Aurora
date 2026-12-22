@@ -1,3 +1,4 @@
+use crate::verified_output::{Directory, Staged};
 use qrcode::{Color, QrCode};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
@@ -36,6 +37,10 @@ pub const MAX_AUTH_FAILURES_PER_WINDOW: u32 = 8;
 /// Окно отслеживания неудачных попыток авторизации.
 pub const AUTH_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(30);
 
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_MULTIPART_OVERHEAD: u64 = 512 * 1024;
+const MAX_TEXT_MESSAGES: usize = 40;
+const MAX_TEXT_MEMORY: usize = 512 * 1024;
 const BODY_CHUNK: usize = 128 * 1024;
 const SOCKET_SLICE_TIMEOUT: Duration = Duration::from_millis(250);
 
@@ -99,6 +104,7 @@ struct DropInner {
     transfer: Option<LiveTransfer>,
     reserved_files: u32,
     reserved_bytes: u64,
+    directory: Option<Arc<Directory>>,
 }
 
 struct DropHubInner {
@@ -121,6 +127,7 @@ impl DropHubInner {
 
 pub struct DropHub {
     shared: Arc<DropHubInner>,
+    lifecycle: Mutex<()>,
 }
 
 impl Drop for DropHub {
@@ -133,6 +140,7 @@ impl Drop for DropHub {
 impl DropHub {
     pub fn new() -> Self {
         Self {
+            lifecycle: Mutex::new(()),
             shared: Arc::new(DropHubInner {
                 inner: Mutex::new(DropInner {
                     running: false,
@@ -142,6 +150,7 @@ impl DropHub {
                     transfer: None,
                     reserved_files: 0,
                     reserved_bytes: 0,
+                    directory: None,
                 }),
                 shutdown: AtomicBool::new(true),
                 alive: AtomicBool::new(false),
@@ -202,8 +211,8 @@ impl DropHub {
             })
             .unwrap_or_else(|_| default_save_dir().display().to_string());
         let path = PathBuf::from(&dir);
-        fs::create_dir_all(&path).map_err(|err| format!("Не удалось создать папку: {err}"))?;
-        open_in_explorer(&path)
+        let directory = Directory::open(&path).map_err(|err| err.to_string())?;
+        open_in_explorer(directory.path())
     }
 
     pub fn start(&self) -> Result<DropSessionInfo, String> {
@@ -216,18 +225,32 @@ impl DropHub {
         save_dir: PathBuf,
         explicit_bind: Option<(&str, u16)>,
     ) -> Result<DropSessionInfo, String> {
+        let _lifecycle = self.lifecycle.lock().map_err(|_| "Сеанс недоступен")?;
         if let Ok(guard) = self.shared.inner.lock() {
             if guard.running {
                 return Ok(guard.info.clone());
             }
         }
-        self.stop()?;
+        self.stop_session()?;
         self.wait_until_stopped();
-
-        fs::create_dir_all(&save_dir)
-            .map_err(|err| format!("Не удалось создать папку загрузок: {err}"))?;
-        let canonical_save_dir = fs::canonicalize(&save_dir)
-            .map_err(|err| format!("Не удалось проверить каталог загрузок: {err}"))?;
+        if self.shared.active_clients.load(Ordering::Acquire) != 0
+            || self.shared.alive.load(Ordering::Acquire)
+        {
+            return Err("Предыдущий сеанс ещё завершает передачу".into());
+        }
+        let parent = save_dir.parent().ok_or("Недопустимая папка загрузок")?;
+        let pinned_parent = Directory::open(parent)
+            .map_err(|err| format!("Не подтверждена папка загрузок: {err}"))?;
+        pinned_parent.verify().map_err(|err| err.to_string())?;
+        match fs::create_dir(&save_dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(format!("Не удалось создать папку загрузок: {err}")),
+        }
+        let directory = Arc::new(
+            Directory::open(&save_dir)
+                .map_err(|err| format!("Не подтверждён каталог загрузок: {err}"))?,
+        );
 
         // Токен формируется исключительно системным CSPRNG (>= 128 бит энтропии).
         // При любой ошибке генератора сервер не запускается.
@@ -257,7 +280,7 @@ impl DropHub {
             port,
             token,
             url,
-            save_dir: canonical_save_dir.display().to_string(),
+            save_dir: directory.path().display().to_string(),
             qr_svg,
             transfer: None,
             session_files_count: 0,
@@ -278,19 +301,22 @@ impl DropHub {
             guard.info = info.clone();
             guard.reserved_files = 0;
             guard.reserved_bytes = 0;
+            guard.directory = Some(directory);
+            guard.texts.clear();
             guard.transfer = None;
         }
 
+        self.shared.alive.store(true, Ordering::Release);
         let shared = Arc::clone(&self.shared);
         std::thread::Builder::new()
             .name("nexus-drop-accept".into())
             .spawn(move || {
-                shared.alive.store(true, Ordering::SeqCst);
                 serve(listener, generation, &shared);
                 shared.alive.store(false, Ordering::SeqCst);
             })
             .map_err(|err| {
-                let _ = self.stop();
+                self.shared.alive.store(false, Ordering::Release);
+                let _ = self.stop_session();
                 format!("Не удалось запустить поток приёма: {err}")
             })?;
 
@@ -298,25 +324,30 @@ impl DropHub {
     }
 
     pub fn stop(&self) -> Result<(), String> {
-        self.shared.shutdown.store(true, Ordering::SeqCst);
-        self.shared.generation.fetch_add(1, Ordering::SeqCst);
+        let _lifecycle = self.lifecycle.lock().map_err(|_| "Сеанс недоступен")?;
+        self.stop_session()
+    }
 
-        // Принудительно прерываем все активные клиентские сокеты, чтобы медленные передачи
-        // не блокировали остановку сервера и закрытие приложения.
+    fn stop_session(&self) -> Result<(), String> {
+        {
+            let mut state = self.shared.inner.lock().map_err(|_| "Сеанс недоступен")?;
+            self.shared.shutdown.store(true, Ordering::SeqCst);
+            self.shared.generation.fetch_add(1, Ordering::SeqCst);
+            state.running = false;
+            state.info.is_running = false;
+            state.info.token.clear();
+            state.info.url.clear();
+            state.info.qr_svg.clear();
+            state.info.transfer = None;
+            state.transfer = None;
+            state.texts.clear();
+            state.directory = None;
+        }
+
         if let Ok(mut streams) = self.shared.active_streams.lock() {
             for (_, stream) in streams.drain() {
                 let _ = stream.shutdown(Shutdown::Both);
             }
-        }
-
-        if let Ok(mut guard) = self.shared.inner.lock() {
-            guard.running = false;
-            guard.info.is_running = false;
-            guard.info.token.clear();
-            guard.info.url.clear();
-            guard.info.qr_svg.clear();
-            guard.info.transfer = None;
-            guard.transfer = None;
         }
         Ok(())
     }
@@ -447,8 +478,11 @@ fn extract_request_token(headers: &str, target: &str) -> Option<String> {
     }
     if let Some(auth) = header_value(headers, "authorization") {
         let trimmed = auth.trim();
-        if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
-            let tok = trimmed[7..].trim();
+        if trimmed
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bearer "))
+        {
+            let tok = trimmed.get(7..)?.trim();
             if !tok.is_empty() {
                 return Some(tok.to_string());
             }
@@ -518,11 +552,12 @@ fn handle_client(
     generation: u64,
     hub: &Arc<DropHubInner>,
 ) -> Result<(), ()> {
+    let deadline = Instant::now() + TRANSFER_TIMEOUT;
     let peer = peer_key(&stream);
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(SOCKET_SLICE_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(BODY_CHUNK_READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
     let (headers, pending) = match read_headers(&mut stream, hub, generation) {
         Ok(value) => value,
@@ -551,7 +586,9 @@ fn handle_client(
     let version = parts.next().unwrap_or("");
     if method.is_empty()
         || target.is_empty()
-        || !version.starts_with("HTTP/1.")
+        || !matches!(version, "HTTP/1.0" | "HTTP/1.1")
+        || !target.is_ascii()
+        || !target.starts_with('/')
         || parts.next().is_some()
     {
         let _ = respond(
@@ -647,6 +684,7 @@ fn handle_client(
             &headers,
             pending,
             supplied_token.as_deref(),
+            deadline,
         ) {
             UploadOutcome::Ok => {
                 let _ = respond(&mut stream, 200, "text/plain; charset=utf-8", b"ok");
@@ -666,6 +704,14 @@ fn handle_client(
                 let _ = respond(
                     &mut stream,
                     413,
+                    "text/plain; charset=utf-8",
+                    err.as_bytes(),
+                );
+            }
+            UploadOutcome::Partial(err) => {
+                let _ = respond(
+                    &mut stream,
+                    409,
                     "text/plain; charset=utf-8",
                     err.as_bytes(),
                 );
@@ -691,6 +737,7 @@ fn handle_client(
             &headers,
             pending,
             supplied_token.as_deref(),
+            deadline,
         ) {
             UploadOutcome::Ok => {
                 let _ = respond(&mut stream, 200, "text/plain; charset=utf-8", b"ok");
@@ -710,6 +757,14 @@ fn handle_client(
                 let _ = respond(
                     &mut stream,
                     413,
+                    "text/plain; charset=utf-8",
+                    err.as_bytes(),
+                );
+            }
+            UploadOutcome::Partial(err) => {
+                let _ = respond(
+                    &mut stream,
+                    409,
                     "text/plain; charset=utf-8",
                     err.as_bytes(),
                 );
@@ -736,144 +791,153 @@ enum UploadOutcome {
     RateLimited,
     TooLarge(String),
     Failed(String),
+    Partial(String),
 }
 
 struct QuotaReservation<'a> {
     hub: &'a DropHubInner,
-    reserved_files: u32,
-    reserved_bytes: u64,
-    active: bool,
+    generation: u64,
+    bytes: u64,
+    file: bool,
+    published: u32,
+    published_bytes: u64,
+    deadline: Instant,
 }
 
 impl<'a> QuotaReservation<'a> {
-    fn try_reserve(hub: &'a DropHubInner, declared_bytes: u64) -> Result<Self, String> {
-        let mut guard = hub
-            .inner
-            .lock()
-            .map_err(|_| "Состояние сессии заблокировано".to_string())?;
-        if guard.info.session_files_count + guard.reserved_files >= MAX_SESSION_FILES_COUNT {
-            let msg =
-                format!("Достигнут лимит файлов за сессию (максимум {MAX_SESSION_FILES_COUNT})");
-            guard.info.limit_reached_reason = Some(msg.clone());
-            return Err(msg);
-        }
-        let projected = guard
-            .info
-            .session_total_bytes
-            .saturating_add(guard.reserved_bytes)
-            .saturating_add(declared_bytes);
-        if projected > MAX_SESSION_TOTAL_BYTES {
-            let msg = format!(
-                "Превышен лимит объёма за сессию ({} МБ)",
-                MAX_SESSION_TOTAL_BYTES / (1024 * 1024)
-            );
-            guard.info.limit_reached_reason = Some(msg.clone());
-            return Err(msg);
-        }
-        guard.reserved_files += 1;
-        guard.reserved_bytes = guard.reserved_bytes.saturating_add(declared_bytes);
-        Ok(Self {
+    fn new(hub: &'a DropHubInner, generation: u64, deadline: Instant) -> Self {
+        Self {
             hub,
-            reserved_files: 1,
-            reserved_bytes: declared_bytes,
-            active: true,
-        })
+            generation,
+            bytes: 0,
+            file: false,
+            published: 0,
+            published_bytes: 0,
+            deadline,
+        }
     }
 
-    fn commit(&mut self, actual_files: u32, actual_bytes: u64) {
-        if !self.active {
-            return;
+    fn reserve(&mut self, bytes: u64) -> Result<(), String> {
+        let mut state = self.hub.inner.lock().map_err(|_| "Сеанс недоступен")?;
+        check_transfer(
+            self.hub.is_stopped(self.generation),
+            self.deadline,
+            Instant::now(),
+        )?;
+        if !self.file
+            && state.info.session_files_count + state.reserved_files >= MAX_SESSION_FILES_COUNT
+        {
+            let message =
+                format!("Достигнут лимит файлов за сессию (максимум {MAX_SESSION_FILES_COUNT})");
+            state.info.limit_reached_reason = Some(message.clone());
+            return Err(message);
         }
-        self.active = false;
-        if let Ok(mut guard) = self.hub.inner.lock() {
-            guard.reserved_files = guard.reserved_files.saturating_sub(self.reserved_files);
-            guard.reserved_bytes = guard.reserved_bytes.saturating_sub(self.reserved_bytes);
-            guard.info.session_files_count =
-                guard.info.session_files_count.saturating_add(actual_files);
-            guard.info.session_total_bytes =
-                guard.info.session_total_bytes.saturating_add(actual_bytes);
+        if state.info.session_total_bytes + state.reserved_bytes + bytes > MAX_SESSION_TOTAL_BYTES {
+            let message = "Превышен лимит объёма за сессию".to_owned();
+            state.info.limit_reached_reason = Some(message.clone());
+            return Err(message);
+        }
+        if self.bytes + bytes > MAX_FILE_SIZE_BYTES {
+            return Err("Превышен лимит одного файла".into());
+        }
+        if !self.file {
+            state.reserved_files += 1;
+            self.file = true;
+        }
+        state.reserved_bytes += bytes;
+        self.bytes += bytes;
+        Ok(())
+    }
+
+    fn publish(&mut self, staged: &mut Staged<'_>, filename: &str) -> Result<(), String> {
+        staged.file_mut().sync_all().map_err(|e| e.to_string())?;
+        let mut state = self.hub.inner.lock().map_err(|_| "Сеанс недоступен")?;
+        check_transfer(
+            self.hub.is_stopped(self.generation),
+            self.deadline,
+            Instant::now(),
+        )?;
+        let path = Path::new(filename);
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("upload");
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| format!(".{s}"))
+            .unwrap_or_default();
+        for suffix in 0..=128 {
+            let name = if suffix == 0 {
+                filename.to_owned()
+            } else {
+                format!("{stem} ({suffix}){ext}")
+            };
+            let final_path = match staged.publish(std::ffi::OsStr::new(&name)) {
+                Ok(path) => path,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("Не удалось сохранить файл: {e}")),
+            };
+            state.reserved_files -= 1;
+            state.reserved_bytes -= self.bytes;
+            state.info.session_files_count += 1;
+            state.info.session_total_bytes += self.bytes;
+            state.files.insert(
+                0,
+                DroppedFileItem {
+                    id: next_seq(self.hub, "file"),
+                    filename: name,
+                    size_bytes: self.bytes,
+                    received_at: local_now(),
+                    status: "SUCCESS".into(),
+                    path: final_path.display().to_string(),
+                },
+            );
+            state.files.truncate(120);
+            self.published += 1;
+            self.published_bytes += self.bytes;
+            self.file = false;
+            self.bytes = 0;
+            return Ok(());
+        }
+        Err("Не удалось выбрать свободное имя файла".into())
+    }
+
+    fn outcome(&self, err: String) -> UploadOutcome {
+        if self.published > 0 {
+            UploadOutcome::Partial(format!(
+                "Передача завершилась частично. Сохранено файлов: {}, байт: {}. {err}",
+                self.published, self.published_bytes
+            ))
+        } else if err.contains("лимит") {
+            UploadOutcome::TooLarge(err)
+        } else {
+            UploadOutcome::Failed(err)
         }
     }
 }
 
 impl Drop for QuotaReservation<'_> {
     fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
-        self.active = false;
-        if let Ok(mut guard) = self.hub.inner.lock() {
-            guard.reserved_files = guard.reserved_files.saturating_sub(self.reserved_files);
-            guard.reserved_bytes = guard.reserved_bytes.saturating_sub(self.reserved_bytes);
+        if let Ok(mut state) = self.hub.inner.lock() {
+            state.reserved_files = state.reserved_files.saturating_sub(u32::from(self.file));
+            state.reserved_bytes = state.reserved_bytes.saturating_sub(self.bytes);
         }
     }
 }
 
-fn can_accept_additional_file_in_request(hub: &DropHubInner) -> Result<(), String> {
-    let mut guard = hub
-        .inner
-        .lock()
-        .map_err(|_| "Состояние сессии заблокировано".to_string())?;
-    if guard.info.session_files_count + guard.reserved_files >= MAX_SESSION_FILES_COUNT {
-        let msg = format!("Достигнут лимит файлов за сессию (максимум {MAX_SESSION_FILES_COUNT})");
-        guard.info.limit_reached_reason = Some(msg.clone());
-        return Err(msg);
-    }
-    Ok(())
-}
-
-struct TempPartFileGuard {
-    path: Option<PathBuf>,
-}
-
-impl TempPartFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
-    }
-
-    fn path(&self) -> &Path {
-        self.path.as_deref().unwrap_or_else(|| Path::new(""))
-    }
-
-    fn defuse(&mut self) {
-        self.path = None;
-    }
-}
-
-impl Drop for TempPartFileGuard {
-    fn drop(&mut self) {
-        if let Some(p) = self.path.take() {
-            let _ = fs::remove_file(p);
-        }
-    }
-}
-
-fn drain_small_rejected_body(
-    stream: &mut TcpStream,
-    pending: Vec<u8>,
-    declared_len: Option<u64>,
-    hub: &DropHubInner,
-    generation: u64,
-) {
-    const MAX_DRAIN_BYTES: u64 = 64 * 1024;
-    if let Some(len) = declared_len {
-        if len > 0 && len <= MAX_DRAIN_BYTES {
-            let mut reader = BodyReader::new(stream, pending, len);
-            let _ = reader.discard_rest(hub, generation);
-            return;
-        }
-    }
+fn drain_rejected(stream: &mut TcpStream) {
+    const MAX_DRAIN: usize = 64 * 1024;
     let _ = stream.set_nonblocking(true);
     let mut scratch = [0u8; 4096];
-    let mut drained = 0usize;
-    while drained < MAX_DRAIN_BYTES as usize {
+    let mut read = 0;
+    while read < MAX_DRAIN {
         match stream.read(&mut scratch) {
             Ok(0) | Err(_) => break,
-            Ok(n) => drained += n,
+            Ok(n) => read += n,
         }
     }
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(SOCKET_SLICE_TIMEOUT));
 }
 
 fn receive_upload(
@@ -884,100 +948,80 @@ fn receive_upload(
     headers: &str,
     pending: Vec<u8>,
     token: Option<&str>,
+    deadline: Instant,
 ) -> UploadOutcome {
-    let parsed_length =
-        header_value(headers, "content-length").and_then(|raw| raw.trim().parse::<u64>().ok());
-
     match authenticate_request(hub, peer, token, generation) {
         AuthCheck::Valid => {}
         AuthCheck::RateLimited => {
-            drain_small_rejected_body(stream, pending, parsed_length, hub, generation);
+            drain_rejected(stream);
             return UploadOutcome::RateLimited;
         }
         AuthCheck::InvalidOrMissing => {
-            drain_small_rejected_body(stream, pending, parsed_length, hub, generation);
+            drain_rejected(stream);
             return UploadOutcome::Forbidden;
         }
     }
-
-    if let Some(te) = header_value(headers, "transfer-encoding") {
-        if !te.trim().eq_ignore_ascii_case("identity") {
-            drain_small_rejected_body(stream, pending, parsed_length, hub, generation);
-            return UploadOutcome::Failed(
-                "Transfer-Encoding не поддерживается — передайте Content-Length".to_string(),
-            );
-        }
-    }
-
-    let length = match header_value(headers, "content-length") {
-        Some(raw) => match raw.trim().parse::<u64>() {
-            Ok(v) if v > 0 => v,
-            Ok(_) => {
-                return UploadOutcome::Failed(
-                    "Пустое тело запроса (Content-Length: 0)".to_string(),
-                );
-            }
-            Err(_) => {
-                return UploadOutcome::Failed("Некорректный заголовок Content-Length".to_string());
-            }
-        },
-        None => return UploadOutcome::Failed("Нет заголовка Content-Length".to_string()),
+    let length = match declared_length(headers) {
+        Ok(length) => length,
+        Err(err) => return UploadOutcome::Failed(err),
     };
-
-    if length > MAX_FILE_SIZE_BYTES {
-        drain_small_rejected_body(stream, pending, Some(length), hub, generation);
-        let msg = format!(
-            "Файл больше допустимого лимита ({} МБ)",
-            MAX_FILE_SIZE_BYTES / (1024 * 1024)
-        );
-        if let Ok(mut guard) = hub.inner.lock() {
-            guard.info.limit_reached_reason = Some(msg.clone());
-        }
-        return UploadOutcome::TooLarge(msg);
-    }
-
-    let mut reservation = match QuotaReservation::try_reserve(hub, length) {
-        Ok(res) => res,
-        Err(msg) => {
-            drain_small_rejected_body(stream, pending, Some(length), hub, generation);
-            return UploadOutcome::TooLarge(msg);
-        }
+    let boundary = match content_boundary(headers) {
+        Ok(boundary) => boundary,
+        Err(err) => return UploadOutcome::Failed(err),
     };
-
-    let save_dir = hub_save_dir(hub);
-    if let Err(err) = fs::create_dir_all(&save_dir) {
-        return UploadOutcome::Failed(format!("Папка недоступна: {err}"));
+    let max = MAX_FILE_SIZE_BYTES
+        + if boundary.is_some() {
+            MAX_MULTIPART_OVERHEAD
+        } else {
+            0
+        };
+    if length > max {
+        drain_rejected(stream);
+        return UploadOutcome::TooLarge("Превышен лимит размера запроса".into());
     }
-    let canon_save_dir = match fs::canonicalize(&save_dir) {
-        Ok(d) => d,
-        Err(err) => return UploadOutcome::Failed(format!("Ошибка каталога загрузок: {err}")),
+    let Some(directory) = hub
+        .inner
+        .lock()
+        .ok()
+        .and_then(|state| state.directory.clone())
+    else {
+        return UploadOutcome::Failed("Каталог сеанса недоступен".into());
     };
-
-    let mut reader = BodyReader::new(stream, pending, length);
-    let outcome = if let Some(boundary) = content_boundary(headers) {
+    let mut quota = QuotaReservation::new(hub, generation, deadline);
+    if let Err(err) = quota.reserve(0) {
+        drain_rejected(stream);
+        return quota.outcome(err);
+    }
+    let mut reader = BodyReader::new(stream, pending, length, deadline);
+    let result = if let Some(boundary) = boundary {
         save_multipart(
             hub,
             generation,
             &mut reader,
-            &canon_save_dir,
+            &directory,
             &boundary,
             length,
+            &mut quota,
         )
     } else {
-        save_raw(hub, generation, &mut reader, &canon_save_dir, length)
-    };
-    clear_transfer(hub);
-
-    match outcome {
-        Ok((files_saved, total_written)) => {
-            if let Err(err) = reader.discard_rest(hub, generation) {
-                return UploadOutcome::Failed(err);
-            }
-            reservation.commit(files_saved, total_written);
-            UploadOutcome::Ok
-        }
-        Err(err) => UploadOutcome::Failed(err),
+        save_raw(hub, generation, &mut reader, &directory, length, &mut quota)
     }
+    .and_then(|_| reader.discard_rest(hub, generation));
+    clear_transfer(hub);
+    match result {
+        Ok(()) => UploadOutcome::Ok,
+        Err(err) => quota.outcome(err),
+    }
+}
+
+fn declared_length(headers: &str) -> Result<u64, String> {
+    if header_value(headers, "transfer-encoding").is_some() {
+        return Err("Transfer-Encoding не поддерживается".into());
+    }
+    header_value(headers, "content-length")
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|length| *length > 0)
+        .ok_or_else(|| "Требуется корректный Content-Length".into())
 }
 
 fn receive_text(
@@ -988,55 +1032,57 @@ fn receive_text(
     headers: &str,
     pending: Vec<u8>,
     token: Option<&str>,
+    deadline: Instant,
 ) -> UploadOutcome {
     match authenticate_request(hub, peer, token, generation) {
         AuthCheck::Valid => {}
         AuthCheck::RateLimited => return UploadOutcome::RateLimited,
         AuthCheck::InvalidOrMissing => return UploadOutcome::Forbidden,
     }
-
-    let length = match header_value(headers, "content-length") {
-        Some(raw) => match raw.trim().parse::<u64>() {
-            Ok(v) if v > 0 => v,
-            Ok(_) => return UploadOutcome::Failed("Пустой текст".to_string()),
-            Err(_) => return UploadOutcome::Failed("Некорректный Content-Length".to_string()),
-        },
-        None => return UploadOutcome::Failed("Нет заголовка Content-Length".to_string()),
+    let length = match declared_length(headers) {
+        Ok(v) => v,
+        Err(err) => return UploadOutcome::Failed(err),
     };
-
     if length > MAX_TEXT_SIZE_BYTES {
-        return UploadOutcome::TooLarge(format!(
-            "Слишком длинный текст (лимит {} КБ)",
-            MAX_TEXT_SIZE_BYTES / 1024
-        ));
+        return UploadOutcome::TooLarge("Слишком длинный текст (лимит 64 КиБ)".into());
     }
-
-    let mut reader = BodyReader::new(stream, pending, length);
+    let mut reader = BodyReader::new(stream, pending, length, deadline);
     if let Err(err) = reader.pull_all(hub, generation) {
         return UploadOutcome::Failed(err);
     }
-    let text = String::from_utf8_lossy(&reader.pending).trim().to_string();
-    if text.is_empty() {
-        return UploadOutcome::Failed("Пустой текст".to_string());
+    if let Err(err) = check_transfer(hub.is_stopped(generation), deadline, Instant::now()) {
+        return UploadOutcome::Failed(err);
     }
-    let clipped = if text.chars().count() > 8000 {
-        text.chars().take(8000).collect()
-    } else {
-        text
+    let Ok(text) = String::from_utf8(reader.pending) else {
+        return UploadOutcome::Failed("Текст должен быть в UTF-8".into());
     };
-    let _ = copy_to_clipboard(&clipped);
-    let _ = append_text_log(hub, &clipped);
-    if let Ok(mut guard) = hub.inner.lock() {
-        guard.texts.insert(
-            0,
-            DropTextItem {
-                id: next_seq(hub, "text"),
-                body: clipped,
-                received_at: local_now(),
-            },
-        );
-        guard.texts.truncate(40);
+    store_received_text(hub, generation, text)
+}
+
+fn store_received_text(hub: &DropHubInner, generation: u64, text: String) -> UploadOutcome {
+    if text.trim().is_empty() || text.len() > MAX_TEXT_SIZE_BYTES as usize {
+        return UploadOutcome::Failed("Недопустимый размер текста".into());
     }
+    let Ok(mut state) = hub.inner.lock() else {
+        return UploadOutcome::Failed("Сеанс недоступен".into());
+    };
+    if hub.is_stopped(generation) {
+        return UploadOutcome::Failed("Сеанс завершён".into());
+    }
+    state.texts.insert(
+        0,
+        DropTextItem {
+            id: next_seq(hub, "text"),
+            body: text,
+            received_at: local_now(),
+        },
+    );
+    state.texts.truncate(MAX_TEXT_MESSAGES);
+    let mut bytes = 0;
+    state.texts.retain(|item| {
+        bytes += item.body.len();
+        bytes <= MAX_TEXT_MEMORY
+    });
     UploadOutcome::Ok
 }
 
@@ -1084,26 +1130,21 @@ fn clear_transfer(hub: &DropHubInner) {
     }
 }
 
-fn hub_save_dir(hub: &DropHubInner) -> PathBuf {
-    hub.inner
-        .lock()
-        .map(|guard| PathBuf::from(&guard.info.save_dir))
-        .unwrap_or_else(|_| default_save_dir())
-}
-
 struct BodyReader<'a> {
     stream: &'a mut TcpStream,
     pending: Vec<u8>,
     remaining: u64,
+    deadline: Instant,
 }
 
 impl<'a> BodyReader<'a> {
-    fn new(stream: &'a mut TcpStream, pending: Vec<u8>, length: u64) -> Self {
+    fn new(stream: &'a mut TcpStream, pending: Vec<u8>, length: u64, deadline: Instant) -> Self {
         let take = (pending.len() as u64).min(length) as usize;
         Self {
             stream,
             pending: pending[..take].to_vec(),
             remaining: length - take as u64,
+            deadline,
         }
     }
 
@@ -1119,7 +1160,7 @@ impl<'a> BodyReader<'a> {
         let read = read_chunk(
             self.stream,
             &mut buf,
-            BODY_CHUNK_READ_TIMEOUT,
+            (Instant::now() + BODY_CHUNK_READ_TIMEOUT).min(self.deadline),
             hub,
             generation,
         )?;
@@ -1145,23 +1186,19 @@ impl<'a> BodyReader<'a> {
         Ok(())
     }
 
-    fn fill_until(
+    fn delimiter(
         &mut self,
+        mark: &[u8],
         limit: usize,
         hub: &DropHubInner,
         generation: u64,
-        found: impl Fn(&[u8]) -> bool,
-    ) -> Result<(), String> {
-        while !found(&self.pending) {
-            if self.pending.len() > limit {
-                return Err("Заголовок multipart слишком большой".to_string());
-            }
-            if self.remaining == 0 {
-                return Err("Тело запроса обрезано".to_string());
+    ) -> Result<usize, String> {
+        loop {
+            if let Some(pos) = bounded_delimiter(&self.pending, mark, limit)? {
+                return Ok(pos);
             }
             self.pull(hub, generation)?;
         }
-        Ok(())
     }
 
     fn discard_rest(&mut self, hub: &DropHubInner, generation: u64) -> Result<(), String> {
@@ -1175,7 +1212,7 @@ impl<'a> BodyReader<'a> {
             let read = read_chunk(
                 self.stream,
                 &mut buf[..want],
-                BODY_CHUNK_READ_TIMEOUT,
+                (Instant::now() + BODY_CHUNK_READ_TIMEOUT).min(self.deadline),
                 hub,
                 generation,
             )?;
@@ -1188,34 +1225,80 @@ impl<'a> BodyReader<'a> {
     }
 }
 
-fn read_chunk(
-    stream: &mut TcpStream,
+fn check_transfer(stopped: bool, deadline: Instant, now: Instant) -> Result<(), String> {
+    if stopped {
+        return Err("Передача прервана: сервер остановлен".into());
+    }
+    if now >= deadline {
+        return Err("Превышен таймаут передачи".into());
+    }
+    Ok(())
+}
+
+fn read_chunk_with_clock(
+    stream: &mut impl Read,
     buf: &mut [u8],
-    timeout: Duration,
-    hub: &DropHubInner,
-    generation: u64,
+    deadline: Instant,
+    now: impl Fn() -> Instant,
+    stopped: impl Fn() -> bool,
 ) -> Result<usize, String> {
-    let deadline = Instant::now() + timeout;
     loop {
-        if hub.is_stopped(generation) {
-            return Err("Передача прервана: сервер остановлен".to_string());
-        }
+        check_transfer(stopped(), deadline, now())?;
         match stream.read(buf) {
-            Ok(read) => return Ok(read),
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Ok(read) => {
+                check_transfer(stopped(), deadline, now())?;
+                return Ok(read);
+            }
             Err(err)
                 if matches!(
                     err.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                if Instant::now() >= deadline {
-                    return Err("Таймаут ожидания данных по сети".to_string());
-                }
-            }
+                    std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                ) => {}
             Err(err) => return Err(format!("Ошибка чтения сокета: {err}")),
         }
     }
+}
+
+fn read_chunk(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    deadline: Instant,
+    hub: &DropHubInner,
+    generation: u64,
+) -> Result<usize, String> {
+    read_chunk_with_clock(stream, buf, deadline, Instant::now, || {
+        hub.is_stopped(generation)
+    })
+}
+
+fn bounded_delimiter(buf: &[u8], marker: &[u8], limit: usize) -> Result<Option<usize>, String> {
+    let pos = find_slice(buf, marker);
+    if pos.is_some_and(|at| at > limit) || (pos.is_none() && buf.len() >= limit + marker.len()) {
+        return Err("Превышен лимит заголовков".into());
+    }
+    Ok(pos)
+}
+
+fn strict_headers(raw: &[u8], request: bool) -> Result<&str, String> {
+    let text = std::str::from_utf8(raw).map_err(|_| "Некорректная кодировка заголовков")?;
+    let mut lines = text.split("\r\n");
+    if request {
+        lines.next();
+    }
+    let mut names = std::collections::HashSet::new();
+    for line in lines {
+        let (name, value) = line.split_once(':').ok_or("Некорректный HTTP-заголовок")?;
+        if name.is_empty()
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || value.chars().any(|c| c.is_control() && c != '\t')
+            || !names.insert(name.to_ascii_lowercase())
+        {
+            return Err("Некорректный или повторный HTTP-заголовок".into());
+        }
+    }
+    Ok(text)
 }
 
 fn read_headers(
@@ -1231,225 +1314,124 @@ fn read_headers(
         if remaining.is_zero() {
             return Err("Превышен таймаут ожидания HTTP-заголовков".to_string());
         }
-        let read = read_chunk(stream, &mut buf, remaining, hub, generation)?;
+        let read = read_chunk(stream, &mut buf, overall_deadline, hub, generation)?;
         if read == 0 {
             break;
         }
         raw.extend_from_slice(&buf[..read]);
-        if let Some(pos) = find_slice(&raw, b"\r\n\r\n") {
-            if pos > MAX_HTTP_HEADERS_BYTES {
-                return Err("Слишком большие HTTP-заголовки".to_string());
-            }
-            let headers = String::from_utf8_lossy(&raw[..pos]).to_string();
+        if let Some(pos) = bounded_delimiter(&raw, b"\r\n\r\n", MAX_HTTP_HEADERS_BYTES)? {
+            let headers = strict_headers(&raw[..pos], true)?.to_owned();
             return Ok((headers, raw[pos + 4..].to_vec()));
-        }
-        if raw.len() > MAX_HTTP_HEADERS_BYTES {
-            return Err("Слишком большие HTTP-заголовки".to_string());
         }
     }
     Err("Заголовки HTTP не завершены".to_string())
-}
-
-fn new_temp_part_path(save_dir: &Path, hub: &DropHubInner, generation: u64) -> PathBuf {
-    let id = hub.seq.fetch_add(1, Ordering::SeqCst);
-    save_dir.join(format!(".nexus-upload-{generation}-{id}.part"))
-}
-
-fn finalize_temp_file(
-    hub: &DropHubInner,
-    part_guard: &mut TempPartFileGuard,
-    save_dir: &Path,
-    clean_filename: &str,
-    size: u64,
-) -> Result<PathBuf, String> {
-    let mut guard = hub
-        .inner
-        .lock()
-        .map_err(|_| "Состояние сессии заблокировано".to_string())?;
-    let final_path = unique_path(save_dir, clean_filename)?;
-    if final_path.parent() != Some(save_dir) {
-        return Err("Выход за пределы каталога сохранения запрещён".to_string());
-    }
-    fs::rename(part_guard.path(), &final_path)
-        .map_err(|err| format!("Не удалось атомарно сохранить файл: {err}"))?;
-    part_guard.defuse();
-    guard.files.insert(
-        0,
-        DroppedFileItem {
-            id: format!("file-{}", hub.seq.fetch_add(1, Ordering::SeqCst)),
-            filename: final_path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| clean_filename.to_string()),
-            size_bytes: size,
-            received_at: local_now(),
-            status: "SUCCESS".to_string(),
-            path: final_path.display().to_string(),
-        },
-    );
-    guard.files.truncate(120);
-    Ok(final_path)
 }
 
 fn save_raw(
     hub: &DropHubInner,
     generation: u64,
     reader: &mut BodyReader<'_>,
-    save_dir: &Path,
+    dir: &Directory,
     total: u64,
-) -> Result<(u32, u64), String> {
-    let part_path = new_temp_part_path(save_dir, hub, generation);
-    let mut part_guard = TempPartFileGuard::new(part_path);
-    let mut size = reader.pending.len() as u64;
-    if size > MAX_FILE_SIZE_BYTES {
-        return Err("Превышен лимит одного файла".to_string());
-    }
-    {
-        let mut file = fs::File::create(part_guard.path())
-            .map_err(|err| format!("Не удалось создать временный файл: {err}"))?;
-        file.write_all(&reader.pending)
-            .map_err(|err| format!("Запись временного файла: {err}"))?;
+    quota: &mut QuotaReservation<'_>,
+) -> Result<(), String> {
+    quota.reserve(total)?;
+    let mut staged = dir.stage().map_err(|e| e.to_string())?;
+    loop {
+        check_transfer(hub.is_stopped(generation), reader.deadline, Instant::now())?;
+        staged
+            .file_mut()
+            .write_all(&reader.pending)
+            .map_err(|e| e.to_string())?;
         reader.pending.clear();
-        let mut buf = vec![0u8; BODY_CHUNK];
-        while reader.remaining > 0 {
-            if hub.is_stopped(generation) {
-                return Err("Передача отменена: сервер остановлен".to_string());
-            }
-            let want = BODY_CHUNK.min(reader.remaining as usize);
-            let read = read_chunk(
-                reader.stream,
-                &mut buf[..want],
-                BODY_CHUNK_READ_TIMEOUT,
-                hub,
-                generation,
-            )?;
-            if read == 0 {
-                return Err("Соединение закрыто до конца файла".to_string());
-            }
-            size = size.saturating_add(read as u64);
-            if size > MAX_FILE_SIZE_BYTES {
-                return Err("Превышен лимит одного файла".to_string());
-            }
-            file.write_all(&buf[..read])
-                .map_err(|err| format!("Запись файла: {err}"))?;
-            reader.remaining -= read as u64;
-            note_transfer(
-                hub,
-                "Входящий файл",
-                total.saturating_sub(reader.remaining),
-                total,
-            );
+        if reader.remaining == 0 {
+            break;
         }
-        file.flush().map_err(|err| format!("Запись файла: {err}"))?;
+        reader.pull(hub, generation)?;
+        note_transfer(hub, "Входящий файл", total - reader.remaining, total);
     }
-    finalize_temp_file(hub, &mut part_guard, save_dir, "upload.bin", size)?;
-    Ok((1, size))
+    quota.publish(&mut staged, "upload.bin")
 }
 
 fn save_multipart(
     hub: &DropHubInner,
     generation: u64,
     reader: &mut BodyReader<'_>,
-    save_dir: &Path,
+    dir: &Directory,
     boundary: &str,
     total: u64,
-) -> Result<(u32, u64), String> {
+    quota: &mut QuotaReservation<'_>,
+) -> Result<(), String> {
     let open = format!("--{boundary}").into_bytes();
     let next_mark = format!("\r\n--{boundary}").into_bytes();
-    reader.fill_until(MAX_HTTP_HEADERS_BYTES, hub, generation, |buf| {
-        find_slice(buf, &open).is_some()
-    })?;
-    let pos = find_slice(&reader.pending, &open).ok_or("Нет границы multipart")?;
-    reader.pending.drain(..pos + open.len());
-    let mut saved_files = 0u32;
-    let mut saved_bytes = 0u64;
+    reader.ensure(open.len() + 2, hub, generation)?;
+    if !reader.pending.starts_with(&open) {
+        return Err("Нет начальной границы multipart".into());
+    }
+    reader.pending.drain(..open.len());
     loop {
-        if hub.is_stopped(generation) {
-            return Err("Передача отменена: сервер остановлен".to_string());
-        }
+        check_transfer(hub.is_stopped(generation), reader.deadline, Instant::now())?;
         reader.ensure(2, hub, generation)?;
         if reader.pending.starts_with(b"--") {
             break;
         }
-        if reader.pending.starts_with(b"\r\n") {
-            reader.pending.drain(..2);
+        if !reader.pending.starts_with(b"\r\n") {
+            return Err("Некорректная граница multipart".into());
         }
-        reader.fill_until(MAX_MULTIPART_PART_HEADER_BYTES, hub, generation, |buf| {
-            find_slice(buf, b"\r\n\r\n").is_some()
-        })?;
-        let sep = find_slice(&reader.pending, b"\r\n\r\n").ok_or("Нет заголовка части")?;
-        let head = String::from_utf8_lossy(&reader.pending[..sep]).to_string();
+        reader.pending.drain(..2);
+        let sep = reader.delimiter(
+            b"\r\n\r\n",
+            MAX_MULTIPART_PART_HEADER_BYTES,
+            hub,
+            generation,
+        )?;
+        let name = filename_from_disposition(strict_headers(&reader.pending[..sep], false)?);
         reader.pending.drain(..sep + 4);
-        if let Some(name) = filename_from_disposition(&head) {
-            if saved_files >= 1 {
-                can_accept_additional_file_in_request(hub)?;
-            }
+        if let Some(name) = name {
+            quota.reserve(0)?;
             let filename = sanitize_filename(&name);
-            let part_path = new_temp_part_path(save_dir, hub, generation);
-            let mut part_guard = TempPartFileGuard::new(part_path);
-            note_transfer(
-                hub,
-                &filename,
-                total.saturating_sub(reader.remaining),
-                total,
-            );
-            match write_until_mark(
+            let mut staged = dir.stage().map_err(|e| e.to_string())?;
+            note_transfer(hub, &filename, total - reader.remaining, total);
+            write_until_mark(
                 hub,
                 generation,
                 reader,
-                part_guard.path(),
+                staged.file_mut(),
                 &next_mark,
                 &filename,
                 total,
-            ) {
-                Ok(size) => {
-                    finalize_temp_file(hub, &mut part_guard, save_dir, &filename, size)?;
-                    saved_files += 1;
-                    saved_bytes = saved_bytes.saturating_add(size);
-                }
-                Err(err) => {
-                    drop(part_guard);
-                    push_file(
-                        hub,
-                        DroppedFileItem {
-                            id: next_seq(hub, "file"),
-                            filename,
-                            size_bytes: 0,
-                            received_at: local_now(),
-                            status: format!("ERROR: {err}"),
-                            path: String::new(),
-                        },
-                    );
-                    return Err(err);
-                }
-            }
+                quota,
+            )?;
+            quota.publish(&mut staged, &filename)?;
         } else {
             skip_until_mark(hub, generation, reader, &next_mark)?;
         }
     }
-    if saved_files == 0 {
-        return Err("Файл не найден в запросе".to_string());
+    if quota.published == 0 {
+        return Err("Файл не найден в запросе".into());
     }
-    Ok((saved_files, saved_bytes))
+    Ok(())
+}
+
+fn multipart_delimiter(data: &[u8], marker: &[u8]) -> Option<usize> {
+    data.windows(marker.len() + 2).position(|chunk| {
+        chunk.starts_with(marker) && matches!(&chunk[marker.len()..], b"\r\n" | b"--")
+    })
 }
 
 fn write_until_mark(
     hub: &DropHubInner,
     generation: u64,
     reader: &mut BodyReader<'_>,
-    path: &Path,
+    file: &mut fs::File,
     mark: &[u8],
     filename: &str,
     total: u64,
-) -> Result<u64, String> {
-    let mut file = fs::File::create(path)
-        .map_err(|err| format!("Не удалось создать временный файл: {err}"))?;
+    quota: &mut QuotaReservation<'_>,
+) -> Result<(), String> {
     let mut tail = Vec::new();
-    let mut written = 0u64;
     loop {
-        if hub.is_stopped(generation) {
-            return Err("Передача отменена: сервер остановлен".to_string());
-        }
+        check_transfer(hub.is_stopped(generation), reader.deadline, Instant::now())?;
         if reader.pending.is_empty() {
             if reader.remaining == 0 {
                 return Err("Файл обрезан до границы multipart".to_string());
@@ -1458,24 +1440,18 @@ fn write_until_mark(
         }
         let mut data = std::mem::take(&mut tail);
         data.append(&mut reader.pending);
-        if let Some(pos) = find_slice(&data, mark) {
-            written = written.saturating_add(pos as u64);
-            if written > MAX_FILE_SIZE_BYTES {
-                return Err("Превышен максимальный размер файла".to_string());
-            }
+        if let Some(pos) = multipart_delimiter(&data, mark) {
+            quota.reserve(pos as u64)?;
             file.write_all(&data[..pos])
                 .map_err(|err| format!("Запись файла: {err}"))?;
             reader.pending = data[pos + mark.len()..].to_vec();
             file.flush().map_err(|err| format!("Запись файла: {err}"))?;
-            return Ok(written);
+            return Ok(());
         }
-        let keep = mark.len().saturating_sub(1);
+        let keep = mark.len() + 1;
         if data.len() > keep {
             let cut = data.len() - keep;
-            written = written.saturating_add(cut as u64);
-            if written > MAX_FILE_SIZE_BYTES {
-                return Err("Превышен максимальный размер файла".to_string());
-            }
+            quota.reserve(cut as u64)?;
             file.write_all(&data[..cut])
                 .map_err(|err| format!("Запись файла: {err}"))?;
             tail = data[cut..].to_vec();
@@ -1494,9 +1470,7 @@ fn skip_until_mark(
 ) -> Result<(), String> {
     let mut tail = Vec::new();
     loop {
-        if hub.is_stopped(generation) {
-            return Err("Передача отменена: сервер остановлен".to_string());
-        }
+        check_transfer(hub.is_stopped(generation), reader.deadline, Instant::now())?;
         if reader.pending.is_empty() {
             if reader.remaining == 0 {
                 return Err("Тело запроса обрезано".to_string());
@@ -1505,11 +1479,11 @@ fn skip_until_mark(
         }
         let mut data = std::mem::take(&mut tail);
         data.append(&mut reader.pending);
-        if let Some(pos) = find_slice(&data, mark) {
+        if let Some(pos) = multipart_delimiter(&data, mark) {
             reader.pending = data[pos + mark.len()..].to_vec();
             return Ok(());
         }
-        let keep = mark.len().saturating_sub(1);
+        let keep = mark.len() + 1;
         if data.len() > keep {
             tail = data[data.len() - keep..].to_vec();
         } else {
@@ -1540,6 +1514,7 @@ fn respond(
         403 => "Forbidden",
         404 => "Not Found",
         408 => "Request Timeout",
+        409 => "Conflict",
         413 => "Payload Too Large",
         429 => "Too Many Requests",
         503 => "Service Unavailable",
@@ -1558,47 +1533,37 @@ fn respond(
     Ok(())
 }
 
-fn append_text_log(hub: &DropHubInner, text: &str) -> Result<(), String> {
-    let save_dir = hub
-        .inner
-        .lock()
-        .map(|guard| PathBuf::from(&guard.info.save_dir))
-        .unwrap_or_else(|_| default_save_dir());
-    fs::create_dir_all(&save_dir).map_err(|err| err.to_string())?;
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(save_dir.join("messages.txt"))
-        .map_err(|err| err.to_string())?;
-    writeln!(file, "[{}] {text}", local_now()).map_err(|err| err.to_string())
-}
-
-fn push_file(hub: &DropHubInner, item: DroppedFileItem) {
-    if let Ok(mut guard) = hub.inner.lock() {
-        guard.files.insert(0, item);
-        guard.files.truncate(120);
-    }
-}
-
 fn next_seq(hub: &DropHubInner, prefix: &str) -> String {
     format!("{prefix}-{}", hub.seq.fetch_add(1, Ordering::SeqCst))
 }
 
-fn content_boundary(headers: &str) -> Option<String> {
-    let value = header_value(headers, "content-type")?;
-    let lower = value.to_ascii_lowercase();
-    let pos = lower.find("boundary=")?;
-    let raw = value[pos + "boundary=".len()..]
-        .split([';', ' ', '\r', '\n'])
+fn content_boundary(headers: &str) -> Result<Option<String>, String> {
+    let Some(value) = header_value(headers, "content-type") else {
+        return Ok(None);
+    };
+    let mut pieces = value.split(';');
+    if !pieces
         .next()
-        .unwrap_or("")
-        .trim_matches('"')
-        .trim();
-    if raw.is_empty() {
-        None
-    } else {
-        Some(raw.to_string())
+        .unwrap_or_default()
+        .trim()
+        .eq_ignore_ascii_case("multipart/form-data")
+    {
+        return Ok(None);
     }
+    let boundary = pieces
+        .filter_map(|piece| piece.trim().split_once('='))
+        .find(|(key, _)| key.trim().eq_ignore_ascii_case("boundary"))
+        .map(|(_, value)| value.trim().trim_matches('"'))
+        .ok_or("Отсутствует граница multipart")?;
+    if boundary.is_empty()
+        || boundary.len() > 70
+        || !boundary
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"'()+_,-./:=?".contains(&b))
+    {
+        return Err("Недопустимая граница multipart".into());
+    }
+    Ok(Some(boundary.to_owned()))
 }
 
 fn header_value<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
@@ -1705,35 +1670,6 @@ pub fn sanitize_filename(raw: &str) -> String {
     } else {
         trimmed
     }
-}
-
-fn unique_path(dir: &Path, filename: &str) -> Result<PathBuf, String> {
-    let candidate = dir.join(filename);
-    if candidate.parent() != Some(dir) {
-        return Err("Некорректный путь файла сохранения".to_string());
-    }
-    if !candidate.exists() {
-        return Ok(candidate);
-    }
-    let path = Path::new(filename);
-    let stem = path
-        .file_stem()
-        .and_then(|v| v.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("aurora-file");
-    let ext = path.extension().and_then(|v| v.to_str()).unwrap_or("");
-    for index in 1..10_000 {
-        let name = if ext.is_empty() {
-            format!("{stem}-{index}")
-        } else {
-            format!("{stem}-{index}.{ext}")
-        };
-        let next = dir.join(name);
-        if next.parent() == Some(dir) && !next.exists() {
-            return Ok(next);
-        }
-    }
-    Err("Не удалось подобрать уникальное имя файла".to_string())
 }
 
 fn find_slice(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -1884,58 +1820,8 @@ fn local_now() -> String {
     }
 }
 
-fn copy_to_clipboard(text: &str) -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        #[link(name = "user32")]
-        unsafe extern "system" {
-            fn OpenClipboard(hwnd: isize) -> i32;
-            fn CloseClipboard() -> i32;
-            fn EmptyClipboard() -> i32;
-            fn SetClipboardData(format: u32, memory: isize) -> isize;
-        }
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GlobalAlloc(flags: u32, bytes: usize) -> isize;
-            fn GlobalLock(memory: isize) -> *mut u8;
-            fn GlobalUnlock(memory: isize) -> i32;
-            fn GlobalFree(memory: isize) -> isize;
-        }
-        let mut units: Vec<u16> = text.encode_utf16().collect();
-        units.push(0);
-        let bytes = units.len() * 2;
-        unsafe {
-            if OpenClipboard(0) == 0 {
-                return false;
-            }
-            let _ = EmptyClipboard();
-            let memory = GlobalAlloc(0x0002, bytes);
-            if memory == 0 {
-                let _ = CloseClipboard();
-                return false;
-            }
-            let locked = GlobalLock(memory);
-            if locked.is_null() {
-                let _ = GlobalFree(memory);
-                let _ = CloseClipboard();
-                return false;
-            }
-            std::ptr::copy_nonoverlapping(units.as_ptr() as *const u8, locked, bytes);
-            let _ = GlobalUnlock(memory);
-            let ok = SetClipboardData(13, memory) != 0;
-            let _ = CloseClipboard();
-            ok
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = text;
-        false
-    }
-}
-
 fn open_in_explorer(path: &Path) -> Result<(), String> {
-    let mut command = std::process::Command::new("explorer.exe");
+    let mut command = crate::windows_host::system_command("explorer.exe");
     command.arg(path.as_os_str());
     #[cfg(target_os = "windows")]
     {
@@ -2110,6 +1996,162 @@ void verifyToken();
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drop_quota_accounts_published_parts_and_releases_unused_capacity() {
+        let hub = DropHub::new();
+        hub.shared.shutdown.store(false, Ordering::Release);
+        let temp = tempfile::tempdir().unwrap();
+        let dest = Directory::open(temp.path()).unwrap();
+        {
+            let mut state = hub.shared.inner.lock().unwrap();
+            state.info.session_files_count = MAX_SESSION_FILES_COUNT - 1;
+            state.info.session_total_bytes = MAX_SESSION_TOTAL_BYTES - 4;
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut first = QuotaReservation::new(&hub.shared, 0, deadline);
+        let mut other = QuotaReservation::new(&hub.shared, 0, deadline);
+        first.reserve(4).unwrap();
+        assert!(other.reserve(0).is_err());
+        assert!(first.reserve(1).is_err());
+        let mut staged = dest.stage().unwrap();
+        staged.file_mut().write_all(b"test").unwrap();
+        first.publish(&mut staged, "fixture.bin").unwrap();
+        assert!(matches!(
+            first.outcome("ошибка позднего этапа".into()),
+            UploadOutcome::Partial(_)
+        ));
+        assert!(other.reserve(0).is_err());
+        drop(first);
+        drop(other);
+        let state = hub.shared.inner.lock().unwrap();
+        assert_eq!(state.info.session_files_count, MAX_SESSION_FILES_COUNT);
+        assert_eq!(state.info.session_total_bytes, MAX_SESSION_TOTAL_BYTES);
+        assert_eq!((state.reserved_files, state.reserved_bytes), (0, 0));
+        assert_eq!(state.files.len(), 1);
+    }
+
+    #[test]
+    fn drop_cancelled_reservations_release_the_exact_amount() {
+        let hub = DropHub::new();
+        hub.shared.shutdown.store(false, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let mut part = QuotaReservation::new(&hub.shared, 0, deadline);
+                    part.reserve(12).unwrap();
+                });
+            }
+        });
+        let state = hub.shared.inner.lock().unwrap();
+        assert_eq!((state.reserved_files, state.reserved_bytes), (0, 0));
+        assert_eq!(state.info.session_total_bytes, 0);
+    }
+
+    #[test]
+    fn drop_multipart_reply_reports_partial_after_one_published_file() {
+        let fixture = tempfile::tempdir().unwrap();
+        let hub = DropHub::new();
+        let info = hub
+            .start_with_config(fixture.path().to_path_buf(), Some(("127.0.0.1", 0)))
+            .unwrap();
+        hub.shared.inner.lock().unwrap().info.session_files_count = MAX_SESSION_FILES_COUNT - 1;
+        let body = "--fixture\r\nContent-Disposition: form-data; name=\"file\"; filename=\"first.txt\"\r\n\r\none\r\n--fixture\r\nContent-Disposition: form-data; name=\"file\"; filename=\"second.txt\"\r\n\r\ntwo\r\n--fixture--\r\n";
+        let mut socket = TcpStream::connect(("127.0.0.1", info.port)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(socket, "POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Nexus-Token: {}\r\nContent-Type: multipart/form-data; boundary=fixture\r\nContent-Length: {}\r\n\r\n{body}", info.token, body.len()).unwrap();
+        socket.shutdown(Shutdown::Write).unwrap();
+        let mut reply = String::new();
+        socket.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 409"), "{reply}");
+        assert_eq!(hub.session().session_files_count, MAX_SESSION_FILES_COUNT);
+        assert_eq!(hub.session().session_total_bytes, 3);
+        assert_eq!(fs::read(fixture.path().join("first.txt")).unwrap(), b"one");
+        assert!(!fixture.path().join("second.txt").exists());
+        hub.stop().unwrap();
+    }
+
+    #[test]
+    fn drop_text_memory_is_bounded_and_legacy_file_untouched() {
+        let hub = DropHub::new();
+        hub.shared.shutdown.store(false, Ordering::Release);
+        let temp = tempfile::tempdir().unwrap();
+        let previous = temp.path().join("messages.txt");
+        fs::write(&previous, b"previous").unwrap();
+        hub.shared.inner.lock().unwrap().directory =
+            Some(Arc::new(Directory::open(temp.path()).unwrap()));
+        for _ in 0..42 {
+            assert!(matches!(
+                store_received_text(&hub.shared, 0, "x".repeat(60_000)),
+                UploadOutcome::Ok
+            ));
+        }
+        let texts = hub.texts();
+        assert!(!texts.is_empty() && texts.len() <= MAX_TEXT_MESSAGES);
+        assert!(texts.iter().map(|text| text.body.len()).sum::<usize>() <= MAX_TEXT_MEMORY);
+        assert_eq!(fs::read(previous).unwrap(), b"previous");
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+        hub.stop().unwrap();
+        assert!(hub.texts().is_empty());
+    }
+
+    #[test]
+    fn drop_headers_validate_utf8_and_reject_ambiguous_framing() {
+        let normal = "GET / HTTP/1.1\r\nAuthorization: Привет";
+        assert!(
+            extract_request_token(strict_headers(normal.as_bytes(), true).unwrap(), "/").is_none()
+        );
+        assert!(
+            strict_headers(
+                b"POST /upload HTTP/1.1\r\nContent-Length: 1\r\ncontent-length: 2",
+                true
+            )
+            .is_err()
+        );
+        assert!(strict_headers(b"header: \xff", false).is_err());
+        assert!(content_boundary("Content-Type: multipart/form-data").is_err());
+        assert!(
+            content_boundary("Content-Type: multipart/form-data; boundary=\"fixture\"").is_ok()
+        );
+    }
+
+    #[test]
+    fn drop_multipart_header_limit_checks_delimiter_offset() {
+        let mark = b"\r\n\r\n";
+        let max = MAX_MULTIPART_PART_HEADER_BYTES;
+        assert_eq!(
+            bounded_delimiter(&[vec![b'x'; max], mark.to_vec()].concat(), mark, max).unwrap(),
+            Some(max)
+        );
+        assert!(
+            bounded_delimiter(&[vec![b'x'; max + 1], mark.to_vec()].concat(), mark, max).is_err()
+        );
+        assert!(multipart_delimiter(b"\r\n--demo-file", b"\r\n--demo").is_none());
+    }
+
+    #[test]
+    fn drop_absolute_deadline_applies_even_when_transport_delivers_bytes() {
+        use std::cell::Cell;
+        let start = Instant::now();
+        let ticks = Cell::new(0);
+        let now = || {
+            let current = ticks.get();
+            ticks.set(current + 1);
+            start + Duration::from_secs(current)
+        };
+        let deadline = start + Duration::from_secs(3);
+        let mut reader = std::io::Cursor::new(b"stream");
+        let mut buffer = [0u8; 1];
+        assert_eq!(
+            read_chunk_with_clock(&mut reader, &mut buffer, deadline, now, || false).unwrap(),
+            1
+        );
+        assert!(read_chunk_with_clock(&mut reader, &mut buffer, deadline, now, || false).is_err());
+        assert!(read_chunk_with_clock(&mut reader, &mut buffer, deadline, now, || true).is_err());
+    }
     use std::collections::HashSet;
     use std::io::{Read, Write};
     use std::time::{SystemTime, UNIX_EPOCH};

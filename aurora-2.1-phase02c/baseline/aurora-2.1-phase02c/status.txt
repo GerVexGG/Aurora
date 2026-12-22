@@ -1,0 +1,56 @@
+## feat/aurora-2.1
+ M .github/workflows/ci.yml
+ M .gitignore
+ M README.md
+ M hwmon-sidecar/Program.cs
+ M hwmon-sidecar/nexus-hwmon.csproj
+ M package.json
+ M src-tauri/Cargo.lock
+ M src-tauri/Cargo.toml
+ D src-tauri/nexus-hwmon.exe
+ M src-tauri/src/archive.rs
+ M src-tauri/src/drop_server.rs
+ M src-tauri/src/lib.rs
+ M src-tauri/src/net_optimizer.rs
+ M src-tauri/src/power_manager.rs
+ M src-tauri/src/process_io.rs
+ M src-tauri/src/scripts.rs
+ M src-tauri/src/settings.rs
+ M src-tauri/src/storage_index.rs
+ M src-tauri/tauri.conf.json
+ M src/App.tsx
+ M src/components/TitleBar.tsx
+ M src/components/modules/CleanupModule.tsx
+ M src/components/modules/HardwareModule.tsx
+ M src/components/modules/ProcessModule.tsx
+ M src/components/modules/SettingsModule.tsx
+ M src/components/modules/StorageDirectoryTree.tsx
+ M src/components/modules/StorageModule.tsx
+ M src/components/shell/navigation.ts
+ M src/hooks/useNexusController.tsx
+ M src/lib/cleanupSelection.ts
+ M src/lib/processTree.ts
+ M src/lib/sensorSummary.ts
+ M src/lib/studio.tsx
+ M src/lib/workspaceNavigation.ts
+ M tests/processPreferencesAndSensors.test.ts
+ M tests/processTree.test.ts
+?? docs/
+?? hwmon-sidecar/ensure-published.mjs
+?? hwmon-sidecar/smoke.ps1
+?? src-tauri/src/aurora_core/
+?? src-tauri/src/cleanup_fs.rs
+?? src-tauri/src/hwmon_diagnostics.rs
+?? src-tauri/src/scripts_elevated.ps1
+?? src-tauri/src/scripts_windows.rs
+?? src-tauri/src/storage_intelligence/
+?? src-tauri/src/windows_host.rs
+?? src/components/modules/HistoryModule.tsx
+?? src/components/modules/OperationsModule.tsx
+?? src/components/modules/StorageImageMetadata.tsx
+?? src/components/modules/StorageIntelligence.css
+?? src/components/modules/StorageIntelligence.tsx
+?? src/components/modules/StorageSimilarImages.tsx
+?? src/hooks/useCoreOperations.tsx
+?? src/lib/auroraCore.ts
+?? tests/auroraCore.test.ts

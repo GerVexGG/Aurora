@@ -1,6 +1,6 @@
 import {
   Activity, Boxes, Cable, Clock3, FolderArchive, HardDrive, Layers3, PanelsTopLeft,
-  RadioTower, Settings2, SquareTerminal,
+  RadioTower, ScanLine, Settings2, SquareTerminal, Wrench,
 } from "lucide-react";
 import type { PageHeaderProps } from "../../lib/studio";
 import "./ModuleSurfaces.css";
@@ -8,7 +8,7 @@ import "./ModuleSurfaces.css";
 const symbols = {
   hardware: Activity, processes: Layers3, network: Cable, storage: HardDrive, startup: PanelsTopLeft,
   cleanup: Boxes, power: Clock3, scripts: SquareTerminal, settings: Settings2, drop: RadioTower,
-  archive: FolderArchive,
+  archive: FolderArchive, diagnostics: ScanLine, toolbox: Wrench,
 };
 
 export function ModuleHeader({ module, title, description, actions }: PageHeaderProps & { module: keyof typeof symbols }) {

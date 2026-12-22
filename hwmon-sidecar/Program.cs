@@ -1,28 +1,44 @@
+using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using LibreHardwareMonitor.Hardware;
+using LibreHardwareMonitor.Hardware.Storage;
+using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 
 namespace NexusHwMon;
 
 public sealed class UpdateVisitor : IVisitor
 {
-    public void VisitComputer(IComputer computer) => computer.Traverse(this);
+    private readonly HashSet<IHardware> updated = new(ReferenceEqualityComparer.Instance);
+    public bool Partial { get; private set; }
+
+    public void VisitComputer(IComputer computer)
+    {
+        updated.Clear();
+        Partial = false;
+        computer.Traverse(this);
+    }
+
+    public bool HasCurrentReadings(IHardware hardware) => updated.Contains(hardware);
 
     public void VisitHardware(IHardware hardware)
     {
         try
         {
             hardware.Update();
-            foreach (var subHardware in hardware.SubHardware)
-            {
-                subHardware.Accept(this);
-            }
+            updated.Add(hardware);
         }
         catch
         {
-            // Игнорируем сбои отдельных защищенных датчиков
+            Partial = true;
+        }
+        foreach (var subHardware in hardware.SubHardware)
+        {
+            subHardware.Accept(this);
         }
     }
 
@@ -49,6 +65,9 @@ public sealed class CpuTelemetryDto
 
     [JsonPropertyName("package_temp_sensor")]
     public string? PackageTempSensor { get; set; }
+
+    [JsonPropertyName("package_temp_unavailable")]
+    public string? PackageTempUnavailable { get; set; }
 
     [JsonPropertyName("max_core_temp_c")]
     public float? MaxCoreTempC { get; set; }
@@ -169,10 +188,37 @@ public sealed class StorageTempDto
 
     [JsonPropertyName("used_percent")]
     public float? UsedPercent { get; set; }
+
+    [JsonPropertyName("device_id")]
+    public int? DeviceId { get; set; }
+
+    [JsonPropertyName("temperature_kind")]
+    public string? TemperatureKind { get; set; }
+
+    [JsonPropertyName("temperature_source")]
+    public string? TemperatureSource { get; set; }
+
+    [JsonPropertyName("temperature_channels")]
+    public List<StorageTemperatureChannelDto> TemperatureChannels { get; } = new();
 }
+
+public sealed record StorageTemperatureChannelDto(
+    [property: JsonPropertyName("index")] int Index,
+    [property: JsonPropertyName("name")] string Name,
+    [property: JsonPropertyName("kind")] string Kind,
+    [property: JsonPropertyName("temp_c")] float TempC);
 
 public sealed class HardwareTelemetryDto
 {
+    private static readonly string? SidecarAssemblyVersion = typeof(HardwareTelemetryDto).Assembly.GetName().Version?.ToString();
+    private static readonly string? MonitorAssemblyVersion = typeof(Computer).Assembly.GetName().Version?.ToString();
+
+    [JsonPropertyName("sidecar_version")]
+    public string? SidecarVersion => SidecarAssemblyVersion;
+
+    [JsonPropertyName("libre_version")]
+    public string? LibreVersion => MonitorAssemblyVersion;
+
     [JsonPropertyName("is_admin")]
     public bool IsAdmin { get; set; }
 
@@ -181,6 +227,15 @@ public sealed class HardwareTelemetryDto
 
     [JsonPropertyName("timestamp_ms")]
     public long TimestampMs { get; set; }
+
+    [JsonPropertyName("protocol_version")]
+    public int ProtocolVersion => 1;
+
+    [JsonPropertyName("sample_sequence")]
+    public long SampleSequence { get; set; }
+
+    [JsonPropertyName("partial")]
+    public bool Partial { get; set; }
 
     [JsonPropertyName("cpu")]
     public CpuTelemetryDto Cpu { get; set; } = new();
@@ -205,6 +260,51 @@ internal static class Program
 {
     private static readonly ManualResetEventSlim ExitEvent = new(false);
 
+    [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern SafeFileHandle OpenDevice(string path, uint access, uint share,
+        IntPtr security, uint creation, uint flags, IntPtr template);
+
+    private static string CpuPackageUnavailableReason()
+    {
+        if (!OperatingSystem.IsWindows())
+            return "pawnio_device_unavailable";
+
+        // Check only whether the same device used by LibreHardwareMonitor can be opened.
+        // The library loads the vendor-signed module and reads the temperature.
+        const uint readWrite = 0xC0000000;
+        const uint shareReadWrite = 3;
+        const uint openExisting = 3;
+        using var device = OpenDevice(@"\\?\GLOBALROOT\Device\PawnIO", readWrite,
+            shareReadWrite, IntPtr.Zero, openExisting, 0, IntPtr.Zero);
+        int error = Marshal.GetLastPInvokeError();
+        if (!device.IsInvalid)
+            return "sensor_no_reading";
+
+        return error switch
+        {
+            5 => "pawnio_access_denied",
+            577 or 1275 => "pawnio_blocked",
+            2 or 3 when PawnIoInstallationAbsent() => "pawnio_not_installed",
+            _ => "pawnio_device_unavailable"
+        };
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static bool PawnIoInstallationAbsent()
+    {
+        try
+        {
+            using var service = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\PawnIO");
+            using var product = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO");
+            return service is null && product is null;
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException or IOException)
+        {
+            return false;
+        }
+    }
+
     private static bool CheckIsAdmin()
     {
         if (!OperatingSystem.IsWindows()) return false;
@@ -220,15 +320,16 @@ internal static class Program
         }
     }
 
-    private static IEnumerable<ISensor> GetAllSensorsRecursive(IHardware hw)
+    private static IEnumerable<ISensor> GetAllSensorsRecursive(IHardware hw, UpdateVisitor visitor)
     {
-        foreach (var s in hw.Sensors)
+        if (visitor.HasCurrentReadings(hw))
         {
-            yield return s;
+            foreach (var sensor in hw.Sensors)
+                yield return sensor;
         }
         foreach (var sub in hw.SubHardware)
         {
-            foreach (var s in GetAllSensorsRecursive(sub))
+            foreach (var s in GetAllSensorsRecursive(sub, visitor))
             {
                 yield return s;
             }
@@ -241,7 +342,7 @@ internal static class Program
     private static bool IsValidPositive(float? val) =>
         val.HasValue && float.IsFinite(val.Value) && val.Value >= 0f;
 
-    private static GpuTelemetryDto MapGpuHardware(IHardware hw)
+    private static GpuTelemetryDto MapGpuHardware(IHardware hw, UpdateVisitor visitor)
     {
         string vendor = hw.HardwareType switch
         {
@@ -276,7 +377,7 @@ internal static class Program
         var fanRpms = new Dictionary<string, (string DisplayName, float Rpm)>(StringComparer.OrdinalIgnoreCase);
         var fanControls = new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var s in GetAllSensorsRecursive(hw))
+        foreach (var s in GetAllSensorsRecursive(hw, visitor))
         {
             string sName = s.Name ?? "";
             string sLower = sName.Trim().ToLowerInvariant();
@@ -456,7 +557,41 @@ internal static class Program
         return gpu;
     }
 
-    public static void Main()
+    public static int Main()
+    {
+        // LibreHardwareMonitor can share driver state across processes. Keep one
+        // owner per desktop session, including when AURORA restarts as admin.
+        Mutex owner;
+        try
+        {
+            owner = new Mutex(false, @"Local\AURORA.HardwareMonitor");
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // A different integrity level may own the mutex during a handoff.
+            return 75;
+        }
+        using var ownedHandle = owner;
+        try
+        {
+            if (!owner.WaitOne(0))
+                return 75;
+        }
+        catch (AbandonedMutexException)
+        {
+            // The previous process exited and Windows transferred ownership.
+        }
+        try
+        {
+            return Run();
+        }
+        finally
+        {
+            owner.ReleaseMutex();
+        }
+    }
+
+    private static int Run()
     {
         Console.OutputEncoding = Encoding.UTF8;
         bool isAdmin = CheckIsAdmin();
@@ -487,94 +622,101 @@ internal static class Program
             }
         });
 
-        var computer = new Computer
-        {
-            IsCpuEnabled = true,
-            IsGpuEnabled = true,
-            IsMotherboardEnabled = true,
-            IsMemoryEnabled = true,
-            IsStorageEnabled = true,
-            IsControllerEnabled = true
-        };
-
+        var computer = new Computer();
         try
         {
+            // Open the shared library first. Enabling a group constructs it
+            // synchronously, so keep each failure local to that group.
             computer.Open();
         }
         catch (Exception ex)
         {
-            try
-            {
-                Console.Error.WriteLine($"[hwmon-open-error] {ex.Message}");
-                Console.Error.Flush();
-            }
-            catch
-            {
-                // Игнорируем сбой stderr при недоступном потоке
-            }
+            ReportFailure("open", ex);
+            return 70;
         }
 
-        var visitor = new UpdateVisitor();
-        var jsonOptions = new JsonSerializerOptions
-        {
-            WriteIndented = false
-        };
+        bool groupsAvailable = EnableGroup("cpu", () => computer.IsCpuEnabled = true);
+        groupsAvailable &= EnableGroup("gpu", () => computer.IsGpuEnabled = true);
+        groupsAvailable &= EnableGroup("motherboard", () => computer.IsMotherboardEnabled = true);
+        groupsAvailable &= EnableGroup("memory", () => computer.IsMemoryEnabled = true);
+        groupsAvailable &= EnableGroup("storage", () => computer.IsStorageEnabled = true);
+        groupsAvailable &= EnableGroup("controller", () => computer.IsControllerEnabled = true);
 
-        while (!ExitEvent.IsSet)
+        var cpuPackageUnavailable = CpuPackageUnavailableReason();
+        var visitor = new UpdateVisitor();
+        long sequence = 0;
+        try
+        {
+            while (!ExitEvent.IsSet)
+            {
+                computer.Accept(visitor);
+                var snapshot = BuildSnapshot(computer, isAdmin, visitor, ++sequence);
+                snapshot.Partial |= !groupsAvailable;
+                if (snapshot.Cpu.PackageTempC is null)
+                    snapshot.Cpu.PackageTempUnavailable = cpuPackageUnavailable;
+                Console.WriteLine(JsonSerializer.Serialize(snapshot));
+                Console.Out.Flush();
+                if (ExitEvent.Wait(1000))
+                    break;
+            }
+            return 0;
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+        {
+            return 0; // The parent closed the pipe.
+        }
+        catch (Exception ex)
+        {
+            ReportFailure("sample", ex);
+            return 71;
+        }
+        finally
         {
             try
             {
-                computer.Accept(visitor);
-                var snapshot = BuildSnapshot(computer, isAdmin);
-                string json = JsonSerializer.Serialize(snapshot, jsonOptions);
-                Console.WriteLine(json);
-                Console.Out.Flush();
-            }
-            catch (IOException)
-            {
-                ExitEvent.Set();
-                break;
-            }
-            catch (ObjectDisposedException)
-            {
-                ExitEvent.Set();
-                break;
+                computer.Close();
             }
             catch (Exception ex)
             {
-                try
-                {
-                    Console.Error.WriteLine($"[hwmon-loop-error] {ex.Message}");
-                    Console.Error.Flush();
-                }
-                catch
-                {
-                    // Игнорируем ошибку записи в stderr
-                }
+                ReportFailure("close", ex);
             }
-
-            if (ExitEvent.Wait(1000))
-            {
-                break;
-            }
-        }
-
-        try
-        {
-            computer.Close();
-        }
-        catch
-        {
-            // Игнорируем ошибки закрытия при выходе
         }
     }
 
-    private static HardwareTelemetryDto BuildSnapshot(Computer computer, bool isAdmin)
+    private static bool EnableGroup(string group, Action enable)
+    {
+        try
+        {
+            enable();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            ReportFailure(group, ex);
+            return false;
+        }
+    }
+
+    private static void ReportFailure(string stage, Exception ex)
+    {
+        try
+        {
+            // The parent accepts the stage and numeric status only.
+            Console.Error.WriteLine($"hwmon:{stage}:{ex.HResult:X8}");
+        }
+        catch (Exception pipeError) when (pipeError is IOException or ObjectDisposedException)
+        {
+        }
+    }
+
+    private static HardwareTelemetryDto BuildSnapshot(Computer computer, bool isAdmin, UpdateVisitor visitor, long sequence)
     {
         var dto = new HardwareTelemetryDto
         {
             IsAdmin = isAdmin,
             SidecarOnline = true,
+            SampleSequence = sequence,
+            Partial = visitor.Partial,
             TimestampMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
         };
 
@@ -590,7 +732,7 @@ internal static class Program
                     dto.Cpu.Name = hw.Name;
                     var clockValues = new List<float>();
 
-                    foreach (var s in GetAllSensorsRecursive(hw))
+                    foreach (var s in GetAllSensorsRecursive(hw, visitor))
                     {
                         string sName = s.Name?.Trim() ?? "";
                         string sLower = sName.ToLowerInvariant();
@@ -656,7 +798,7 @@ internal static class Program
                 case HardwareType.GpuAmd:
                 case HardwareType.GpuIntel:
                 {
-                    dto.Gpus.Add(MapGpuHardware(hw));
+                    dto.Gpus.Add(MapGpuHardware(hw, visitor));
                     break;
                 }
 
@@ -670,7 +812,7 @@ internal static class Program
                         dto.MotherboardName = hw.Name;
                     }
 
-                    foreach (var s in GetAllSensorsRecursive(hw))
+                    foreach (var s in GetAllSensorsRecursive(hw, visitor))
                     {
                         string sName = s.Name ?? "Датчик";
                         if (s.SensorType == SensorType.Fan && IsValidPositive(s.Value))
@@ -697,18 +839,31 @@ internal static class Program
                 {
                     var st = new StorageTempDto
                     {
-                        Name = hw.Name
+                        Name = hw.Name,
+                        TemperatureSource = "LibreHardwareMonitor"
                     };
+                    if (hw is StorageDevice disk)
+                    {
+                        st.DeviceId = checked((int)disk.Storage.DriveNumber);
+                        st.TemperatureKind = disk.Storage.IsNVMe ? "nvme_composite" : "smart_current";
+                    }
 
-                    foreach (var s in GetAllSensorsRecursive(hw))
+                    foreach (var s in GetAllSensorsRecursive(hw, visitor).Where(s => ReferenceEquals(s.Hardware, hw)))
                     {
                         string sLower = (s.Name ?? "").ToLowerInvariant();
                         if (s.SensorType == SensorType.Temperature && IsValidTemp(s.Value))
                         {
-                            if (!st.TempC.HasValue || sLower.Contains("composite") || sLower.Contains("temperature"))
-                            {
+                            // In LibreHardwareMonitor 0.9.6 index 0 is the current SMART temperature.
+                            // NVMe indices 10 and 11 are controller limits.
+                            if (s.Index == 0 && st.TemperatureKind is not null)
                                 st.TempC = s.Value!.Value;
-                            }
+                            else
+                                st.TemperatureChannels.Add(new(s.Index, s.Name ?? $"Temperature #{s.Index}", s.Index switch
+                                {
+                                    10 when st.TemperatureKind == "nvme_composite" => "warning_limit",
+                                    11 when st.TemperatureKind == "nvme_composite" => "critical_limit",
+                                    _ => "sensor"
+                                }, s.Value!.Value));
                         }
                         else if (s.SensorType == SensorType.Load && IsValidPositive(s.Value))
                         {

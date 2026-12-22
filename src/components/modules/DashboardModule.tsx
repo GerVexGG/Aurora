@@ -1,10 +1,9 @@
-import { formatJitter, JITTER_HELP } from "../../lib/latencyHistory";
 import { useWorkspaceState } from "../../hooks/useWorkspaceState";
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   Activity, ArrowDownLeft, ArrowRight, ArrowUpRight, Cable, Check, ChevronDown,
   CircuitBoard, Clock3, Cpu, FolderOpen, Gauge, HardDrive, Layers3, MemoryStick,
-  Network, Power, Radio, Smartphone, Terminal, Trash2, type LucideIcon,
+  Network, Power, Smartphone, Terminal, Trash2, type LucideIcon,
 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { formatCountdown, type HistoryPoint } from "../../lib/studio";
@@ -12,20 +11,24 @@ import type { NexusController } from "../../hooks/useNexusController";
 import "./DashboardAurora.css";
 
 type Sample = HistoryPoint & { capturedAt: number };
-type RouteSample = { responseMs: number | null; capturedAt: number };
+type RouteSample = { responseMs: number | null; capturedAt: number; method: string };
 type ChartKey = "cpu" | "ram";
 
 interface RouteProbe {
   host: string;
   label: string;
-  ping_ms: number;
+  ping_ms: number | null;
   rtt_range_ms: number | null;
-  method?: string;
+  method: string;
+  observed_at: number;
+  responses: number;
+  attempts: number;
+  outcome: string;
 }
 
 const series = [
-  { key: "cpu", color: "#4ae7ec", label: "CPU" },
-  { key: "ram", color: "#b19aff", label: "RAM" },
+  { key: "cpu", color: "var(--aurora-chart-a)", label: "CPU" },
+  { key: "ram", color: "var(--aurora-chart-b)", label: "RAM" },
 ] as const;
 
 const quickLinks = [
@@ -39,6 +42,28 @@ const quickLinks = [
 const dayFormat = new Intl.DateTimeFormat("ru-RU", { weekday: "long", day: "numeric", month: "long" });
 const percentage = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 1 });
 const chartY = (value: number) => 100 - Math.min(100, Math.max(0, value));
+
+function loadPaths(samples: Sample[], key: ChartKey, width: number, baseline: number, y: (value: number) => number) {
+  const start = samples[0]?.capturedAt ?? 0;
+  const span = Math.max(1, (samples[samples.length - 1]?.capturedAt ?? start) - start);
+  let line = "", area = "", current = "";
+  let firstX = 0, lastX = 0;
+  for (const sample of samples) {
+    const value = sample[key];
+    if (value == null) {
+      if (current) area += `${current} L${lastX},${baseline} H${firstX} Z `;
+      current = "";
+      continue;
+    }
+    lastX = width * (sample.capturedAt - start) / span;
+    if (!current) firstX = lastX;
+    const point = `${current ? "L" : "M"}${lastX.toFixed(2)},${y(value).toFixed(2)} `;
+    current += point;
+    line += point;
+  }
+  if (current) area += `${current} L${lastX},${baseline} H${firstX} Z`;
+  return { line, area };
+}
 
 function RouteTrend({ samples }: { samples: RouteSample[] }) {
   const first = samples[0];
@@ -59,7 +84,7 @@ function RouteTrend({ samples }: { samples: RouteSample[] }) {
   }).join(" ");
   return (
     <details className="av-dash-trend">
-      <summary>История задержки · Москва</summary>
+      <summary>История задержки · Москва · {last.method}</summary>
       <svg viewBox="0 0 200 34" preserveAspectRatio="none" aria-hidden>
         <path d={d} fill="none" stroke="var(--dash-cyan)" strokeWidth="1.5" vectorEffect="non-scaling-stroke" />
       </svg>
@@ -98,14 +123,11 @@ const CpuTrend = memo(function CpuTrend({ history }: { history: Sample[] }) {
   const last = samples[samples.length - 1];
   const id = useId();
   if (!first || !last || first === last) return <span className="av-cpu-trend" aria-hidden />;
-  const span = Math.max(1, last.capturedAt - first.capturedAt);
-  const path = samples.map((sample, index) =>
-    `${index ? "L" : "M"} ${(220 * (sample.capturedAt - first.capturedAt) / span).toFixed(2)},${(3 + chartY(sample.cpu) * .35).toFixed(2)}`
-  ).join(" ");
+  const path = loadPaths(samples, "cpu", 220, 42, (value) => 3 + chartY(value) * .35);
   return <svg viewBox="0 0 220 42" preserveAspectRatio="none" className="av-cpu-trend" aria-hidden>
-    <defs><linearGradient id={id} x2="0" y2="1"><stop stopColor="#15d9f3" stopOpacity=".36"/><stop offset="1" stopColor="#15d9f3" stopOpacity="0"/></linearGradient></defs>
-    <path d={`${path} L220 42 L0 42 Z`} fill={`url(#${id})`} />
-    <path d={path} stroke="#63ecff" strokeWidth="1.7" fill="none" vectorEffect="non-scaling-stroke" />
+    <defs><linearGradient id={id} x2="0" y2="1"><stop stopColor="var(--aurora-chart-a)" stopOpacity=".36"/><stop offset="1" stopColor="var(--aurora-chart-a)" stopOpacity="0"/></linearGradient></defs>
+    <path d={path.area} fill={`url(#${id})`} />
+    <path d={path.line} stroke="var(--aurora-chart-a)" strokeWidth="1.7" fill="none" vectorEffect="non-scaling-stroke" />
   </svg>;
 });
 
@@ -119,8 +141,8 @@ function NetworkTrend({ history }: { history: NexusController["netSpeedHistory"]
       const rx = 30 * rxBps / peak;
       const tx = 30 * txBps / peak;
       return <g key={at}>
-        <rect x={index * 8} y={30 - rx} width="3" height={rx} rx=".7" fill="#31d7f5" />
-        <rect x={index * 8 + 3.5} y={30 - tx} width="3" height={tx} rx=".7" fill="#ad80ff" />
+        <rect x={index * 8} y={30 - rx} width="3" height={rx} rx=".7" fill="var(--aurora-chart-a)" />
+        <rect x={index * 8 + 3.5} y={30 - tx} width="3" height={tx} rx=".7" fill="var(--aurora-chart-b)" />
       </g>;
     })}
   </svg>;
@@ -141,15 +163,10 @@ const SystemHistory = memo(function SystemHistory({ history }: { history: Sample
   const selected = cursor === null ? -1 : samples.findIndex(({ capturedAt }) => capturedAt === cursor);
   const index = selected >= 0 ? selected : samples.length - 1;
   const point = samples[index];
-  const paths = useMemo(() => {
-    if (!samples.length) return { cpu: "", ram: "" };
-    const start = samples[0].capturedAt;
-    const path = (key: ChartKey) => samples.map((sample, index) => {
-      const x = ((sample.capturedAt - start) / span) * 600;
-      return `${index === 0 ? "M" : "L"}${x.toFixed(2)},${chartY(sample[key]).toFixed(2)}`;
-    }).join(" ");
-    return { cpu: path("cpu"), ram: path("ram") };
-  }, [samples, span]);
+  const paths = useMemo(() => ({
+    cpu: loadPaths(samples, "cpu", 600, 100, chartY),
+    ram: loadPaths(samples, "ram", 600, 100, chartY),
+  }), [samples]);
   const markerX = point ? ((point.capturedAt - first.capturedAt) / span) * 600 : 0;
 
   return (
@@ -168,7 +185,7 @@ const SystemHistory = memo(function SystemHistory({ history }: { history: Sample
         {series.map(({ key, label, color }) => (
           <div key={key}>
             <span className="av-chart-label"><i style={{ backgroundColor: color }} />{label}</span>
-            <strong>{point ? percentage.format(point[key]) : "—"}{point && <small> %</small>}</strong>
+            <strong>{point?.[key] == null ? "—" : <>{percentage.format(point[key])}<small> %</small></>}</strong>
           </div>
         ))}
         <span className="av-chart-sample" title="Время выбранного замера"><Clock3 size={12} aria-hidden />{point?.timestamp ?? "Ожидание данных"}</span>
@@ -181,7 +198,7 @@ const SystemHistory = memo(function SystemHistory({ history }: { history: Sample
           <svg viewBox="0 0 600 100" preserveAspectRatio="none" tabIndex={0} role="slider"
             aria-label="Замер нагрузки. Используйте стрелки для просмотра истории."
             aria-valuemin={1} aria-valuemax={samples.length} aria-valuenow={index + 1}
-            aria-valuetext={`${point.timestamp}, CPU ${percentage.format(point.cpu)}%, RAM ${percentage.format(point.ram)}%`}
+            aria-valuetext={`${point.timestamp}, CPU ${point.cpu == null ? "нет данных" : percentage.format(point.cpu) + "%"}, RAM ${percentage.format(point.ram)}%`}
             onPointerMove={(event) => {
               const bounds = event.currentTarget.getBoundingClientRect();
               const target = ((event.clientX - bounds.left) / bounds.width) * span + first.capturedAt;
@@ -212,8 +229,8 @@ const SystemHistory = memo(function SystemHistory({ history }: { history: Sample
             ))}</defs>
             {[0, 25, 50, 75, 100].map((y) => <path key={y} d={`M0 ${y}H600`} className="av-chart-gridline" />)}
             {[0, 150, 300, 450, 600].map((x) => <path key={x} d={`M${x} 0V100`} className="av-chart-gridline av-chart-gridline--minor" />)}
-            {series.map(({ key }) => <path key={key} d={`${paths[key]} L600,100 H0 Z`} fill={`url(#${gradientId + key})`} />)}
-            {series.map(({ key, color }) => <path key={key} d={paths[key]} fill="none" stroke={color}
+            {series.map(({ key }) => <path key={key} d={paths[key].area} fill={`url(#${gradientId + key})`} />)}
+            {series.map(({ key, color }) => <path key={key} d={paths[key].line} fill="none" stroke={color}
               strokeWidth="2" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />)}
             {selected >= 0 && <path d={`M${markerX} 0V100`} className="av-chart-crosshair" />}
           </svg>
@@ -226,45 +243,49 @@ const SystemHistory = memo(function SystemHistory({ history }: { history: Sample
 
 function NetworkPanel({ c }: { c: NexusController }) {
   const [diagnosticsOpen, setDiagnosticsOpen] = useWorkspaceState("dashboard.diagnosticsOpen", false);
+  const [externalEnabled, setExternalEnabled] = useState(false);
   const [routes, setRoutes] = useState<RouteProbe[] | null>(null);
   const [routeSamples, setRouteSamples] = useState<RouteSample[]>([]);
   const [routesError, setRoutesError] = useState("");
   const [diagnostic, setDiagnostic] = useState<"dns" | "priority" | null>(null);
   const [feedback, setFeedback] = useState<{ text: string; error: boolean } | null>(null);
-  const routeRequest = useRef<Promise<RouteProbe[]> | null>(null);
+  const routeRequest = useRef<Promise<RouteProbe[] | null> | null>(null);
   const primary = c.netSnapshotError ? undefined : c.netSnapshot?.adapters.find((adapter) => adapter.is_primary && adapter.is_connected);
   const primaryHistory = primary && c.netSpeedHistory[0]?.adapter === primary.id ? c.netSpeedHistory : [];
   useEffect(() => {
-    if (!diagnosticsOpen || !c.windowVisible) return;
+    if (!externalEnabled || !diagnosticsOpen || !c.windowVisible) return;
     setRoutes(null);
     setRouteSamples([]);
     setRoutesError("");
     let alive = true;
     let timer: number | undefined;
     const poll = async () => {
-      const request = routeRequest.current ?? invoke<RouteProbe[]>("probe_game_routes");
+      const request = routeRequest.current ?? invoke<RouteProbe[] | null>("probe_game_routes", { enable: true });
       routeRequest.current = request;
       try {
         const next = await request;
-        if (!alive) return;
+        if (!alive || next === null) return;
         setRoutes(next.filter((route) => route.label && route.host));
-        const capturedAt = performance.now();
-        const latency = next.find((route) => route.label.includes("Москва"))?.ping_ms ?? 0;
-        setRouteSamples((current) => [...current.slice(-14), { responseMs: latency > 0 ? latency : null, capturedAt }]);
+        const sample = next.find((route) => route.label.includes("Москва"));
+        if (sample) setRouteSamples(current => [
+          ...(current[current.length - 1]?.method === sample.method ? current.slice(-14) : []),
+          { responseMs: sample.ping_ms, capturedAt: sample.observed_at, method: sample.method },
+        ]);
         setRoutesError("");
       } catch (error) {
         if (alive) setRoutesError(String(error));
       } finally {
         if (routeRequest.current === request) routeRequest.current = null;
-        if (alive) timer = window.setTimeout(poll, 2000);
+        if (alive) timer = window.setTimeout(poll, 5000);
       }
     };
     void poll();
     return () => {
       alive = false;
       window.clearTimeout(timer);
+      void invoke("probe_game_routes", { enable: false }).catch(() => undefined);
     };
-  }, [diagnosticsOpen, c.windowVisible]);
+  }, [externalEnabled, diagnosticsOpen, c.windowVisible]);
 
   const runDiagnostic = async (operation: "dns" | "priority") => {
     if (operation === "priority" && !c.isElevatedAdmin) {
@@ -294,21 +315,29 @@ function NetworkPanel({ c }: { c: NexusController }) {
         {[{ label: "Приём", Icon: ArrowDownLeft, speed: c.rxParts }, { label: "Отдача", Icon: ArrowUpRight, speed: c.txParts }].map(({ label, Icon, speed }) => (
           <div key={label}><dt><Icon size={14} />{label}</dt><dd>{c.metricsReady ? <>{speed.value.replace(".", ",")} <small>{speed.unit === "MB/S" ? "МБ/с" : "КБ/с"}</small></> : "—"}</dd></div>
         ))}
-        <div title={c.metrics.net_ping_sample?.host ?? "Внешний контрольный адрес"}><dt><Radio size={14} />Внешний замер</dt><dd>{!c.metricsError && c.metrics.net_ping_sample?.rtt_ms != null ? <>{c.metrics.net_ping_sample.rtt_ms < 1 ? "<1" : c.metrics.net_ping_sample.rtt_ms} <small>мс · {c.metrics.net_ping_method}</small></> : "—"}</dd></div>
-        <div className="av-net-jitter" title={JITTER_HELP}><dt>Джиттер</dt><dd>{formatJitter(c.metricsError ? null : c.networkJitter)}</dd></div>
+
       </dl>
       <NetworkTrend history={primaryHistory} />
       <details className="av-net-diagnostics" open={diagnosticsOpen} onToggle={(event) => setDiagnosticsOpen(event.currentTarget.open)}>
         <summary><Cable size={15} aria-hidden />Маршруты и диагностика<ChevronDown size={15} aria-hidden /></summary>
-        {routesError && <p role="alert" className="av-dash-error">{routesError}</p>}
-        {routes === null && !routesError ? <p>Запрос задержки…</p> : routes && routes.length > 0 ? (
+        <label><input type="checkbox" checked={externalEnabled} onChange={(event) => {
+          setExternalEnabled(event.target.checked);
+          if (!event.target.checked) { setRoutes(null); setRouteSamples([]); setRoutesError(""); }
+        }} /> Включить внешний замер</label>
+        <p>ICMP и TCP к 1.1.1.1:53, 162.159.135.234:443 и 1.0.0.1:53.</p>
+        {!externalEnabled && <p>Внешняя задержка · Н/Д</p>}
+        {externalEnabled && routesError && <p role="alert" className="av-dash-error">{routesError}</p>}
+        {externalEnabled && (routes === null && !routesError ? <p>Запрос задержки…</p> : routes && routes.length > 0 ? (
           <ul>{routes.map((route) => (
             <li key={route.host}>
               <span title={route.host}>{route.label}</span>
-              <span>{route.ping_ms > 0 ? `${route.ping_ms} мс${route.rtt_range_ms != null ? ` · диапазон ${route.rtt_range_ms} мс` : ""}${route.method ? " · " + route.method : ""}` : "Нет ответа"}</span>
+              <span>{Date.now() - route.observed_at > 20_000 || routesError ? "Замер устарел" :
+                route.ping_ms != null ? `${route.ping_ms} мс${route.rtt_range_ms != null ? ` · диапазон ${route.rtt_range_ms} мс` : ""}` :
+                ({ timeout: "Таймаут", connection_refused: "Соединение отклонено", connection_error: "Ошибка соединения", unavailable: "Источник недоступен" } as Record<string, string>)[route.outcome] ?? "Нет ответа"}
+                {route.method && ` · ${route.method} · ${route.responses}/${route.attempts}`}</span>
             </li>
           ))}</ul>
-        ) : !routesError && <p>Нет результатов опроса</p>}
+        ) : !routesError && <p>Нет результатов опроса</p>)}
         <RouteTrend samples={routeSamples} />
         <div className="av-net-actions">
           <button type="button" className="nexus-button" disabled={diagnostic !== null} onClick={() => void runDiagnostic("dns")}>{diagnostic === "dns" ? "Очистка…" : "Сброс DNS"}</button>
@@ -342,7 +371,7 @@ export function DashboardModule({ c }: { c: NexusController }) {
   const gpuLoadReady = !hwStale && gpuLoad !== null;
   const sensorState = hwmonStatus.status === "driver_blocked" ? "Часть датчиков заблокирована Windows" :
     hwStale ? "Показания датчиков устарели" :
-    hwmonStatus.status === "ready" && hwData?.sidecar_online ? "Аппаратные датчики подключены" :
+    hwmonStatus.status === "ready" && hwData?.sidecar_online ? (hwData.partial ? "Часть аппаратных датчиков недоступна" : "Аппаратные датчики подключены") :
     hwData ? "Доступны показания Windows" : "Ожидание датчиков";
   const warnings = c.thermalWarnings;
   const timer = c.timerState && c.remainingSeconds > 0;
@@ -365,7 +394,7 @@ export function DashboardModule({ c }: { c: NexusController }) {
         <div className="av-dash-core">
           <div className="av-dash-resources" aria-label="Нагрузка оборудования">
             <Resource label="CPU" icon={Cpu} hue="mint" onOpen={openHardware} unit="%"
-              value={metricsReady ? percentage.format(metrics.cpu_usage) : null}
+              value={metricsReady && metrics.cpu_usage != null ? percentage.format(metrics.cpu_usage) : null}
               detail={cpu?.name?.trim() || "Процессор"} readings={[
                 { label: "Частота", value: hwStale ? null : showClock(cpu?.avg_clock_mhz) },
                 { label: "Температура пакета", value: hwStale ? null : formatReading(cpuTemp, "°C") },

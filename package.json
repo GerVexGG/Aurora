@@ -1,13 +1,15 @@
 {
   "name": "aurora",
   "private": true,
-  "version": "2.0.0",
+  "version": "2.1.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:desktop": "node hwmon-sidecar/ensure-published.mjs --if-needed && npm run dev",
     "build": "tsc && vite build",
-    "build:sidecar": "dotnet publish hwmon-sidecar/nexus-hwmon.csproj -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o hwmon-sidecar/bin/publish && node -e \"require('node:fs').copyFileSync('hwmon-sidecar/bin/publish/aurora-hwmon.exe', 'src-tauri/nexus-hwmon.exe')\"",
-    "build:all": "npm run build:sidecar && npm run build",
+    "build:sidecar": "node hwmon-sidecar/ensure-published.mjs",
+    "build:all": "npm run release:check && npm run build:sidecar && npm run build",
+    "release:check": "node scripts/check-release-version.mjs",
     "test": "node --test tests/*.test.ts",
     "preview": "vite preview",
     "tauri": "tauri"

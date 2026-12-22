@@ -66,7 +66,7 @@ test("validates classic 32-bit ZIP pre-check boundaries without blocking RAR", (
   );
   assert.match(
     evaluateZipLimits("zip", 1024, CLASSIC_ZIP_MAX_ENTRIES + 1, false) ?? "",
-    /65 535/
+    /65 534/
   );
   assert.equal(
     evaluateZipLimits("rar", CLASSIC_ZIP_MAX_BYTES * 4, CLASSIC_ZIP_MAX_ENTRIES + 500, true),

@@ -1,8 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+#[cfg(test)]
 use std::fs;
+#[cfg(test)]
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -28,6 +30,7 @@ pub enum SavedRegDword {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct PacketPriorityBackup {
     pub captured_at: String,
     pub network_throttling_index: Option<SavedRegDword>,
@@ -35,6 +38,7 @@ pub struct PacketPriorityBackup {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct AdapterPropertyBackup {
     pub registry_keyword: String,
     pub display_name: String,
@@ -45,6 +49,7 @@ pub struct AdapterPropertyBackup {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct AdapterTuningBackup {
     pub interface_guid: String,
     pub interface_description: String,
@@ -56,6 +61,7 @@ pub struct AdapterTuningBackup {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct NetworkOptimizerBackupStore {
     pub version: u32,
     pub packet_priority: Option<PacketPriorityBackup>,
@@ -64,6 +70,7 @@ pub struct NetworkOptimizerBackupStore {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct NetworkOptimizerStatus {
+    pub can_modify: bool,
     pub packet_priority_enabled: bool,
     pub packet_priority_has_backup: bool,
     pub ethernet_tuned: bool,
@@ -103,27 +110,122 @@ pub fn normalize_adapter_id(raw: &str) -> String {
 }
 
 pub fn adapter_matches_hardware(backup: &AdapterTuningBackup, live: &LiveEthernetAdapter) -> bool {
-    if normalize_adapter_id(&backup.interface_guid) != normalize_adapter_id(&live.interface_guid) {
-        return false;
-    }
-    let backup_pnp = backup.pnp_device_id.trim();
-    let live_pnp = live.pnp_device_id.trim();
-    if !backup_pnp.is_empty() && !live_pnp.is_empty() {
-        return backup_pnp.eq_ignore_ascii_case(live_pnp);
-    }
-    let backup_desc = backup.interface_description.trim();
-    let live_desc = live.interface_description.trim();
-    if !backup_desc.is_empty() && !live_desc.is_empty() {
-        return backup_desc.eq_ignore_ascii_case(live_desc);
-    }
-    true
+    normalize_adapter_id(&backup.interface_guid) == normalize_adapter_id(&live.interface_guid)
+        && !backup.pnp_device_id.trim().is_empty()
+        && backup
+            .pnp_device_id
+            .eq_ignore_ascii_case(&live.pnp_device_id)
+        && !backup.mac_address.trim().is_empty()
+        && backup.mac_address.eq_ignore_ascii_case(&live.mac_address)
+}
+
+fn valid_guid(guid: &str) -> bool {
+    let guid = guid
+        .strip_prefix('{')
+        .and_then(|inner| inner.strip_suffix('}'))
+        .unwrap_or(guid);
+    let lengths: Vec<_> = guid.split('-').map(str::len).collect();
+    lengths == [8, 4, 4, 4, 12] && guid.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit())
 }
 
 fn is_target_keyword(keyword: &str) -> bool {
-    let lower = keyword.to_ascii_lowercase();
-    lower.contains("eee")
-        || lower.contains("greenethernet")
-        || lower.contains("interruptmoderation")
+    matches!(
+        keyword
+            .trim_start_matches('*')
+            .to_ascii_lowercase()
+            .as_str(),
+        "eee" | "enableeee" | "advancedeee" | "greenethernet" | "interruptmoderation"
+    )
+}
+
+const JOURNAL_VERSION: u32 = 2;
+const MAX_JOURNAL_BYTES: usize = 128 * 1024;
+const MAX_PROPERTIES: usize = 8;
+
+fn validate_store(store: &NetworkOptimizerBackupStore) -> Result<(), String> {
+    let valid_text = |s: &str, limit: usize| {
+        !s.is_empty() && s.len() <= limit && !s.chars().any(char::is_control)
+    };
+    let valid_values = |values: &Option<Vec<String>>| {
+        values.as_ref().is_none_or(|v| {
+            !v.is_empty() && v.len() <= 16 && v.iter().all(|s| s.parse::<u32>().is_ok())
+        })
+    };
+    let valid_dword = |value: &Option<SavedRegDword>, max, sentinel| match value {
+        Some(SavedRegDword::Present(value)) => *value <= max || Some(*value) == sentinel,
+        _ => true,
+    };
+    if store.version != JOURNAL_VERSION
+        || store
+            .adapters
+            .values()
+            .map(|a| a.properties.len())
+            .sum::<usize>()
+            > MAX_PROPERTIES
+        || store.packet_priority.as_ref().is_some_and(|p| {
+            !valid_text(&p.captured_at, 64)
+                || !valid_dword(&p.network_throttling_index, 70, Some(u32::MAX))
+                || !valid_dword(&p.system_responsiveness, 100, None)
+        })
+    {
+        return Err(
+            "Системный журнал Network Optimizer имеет неподтверждённую схему или значения".into(),
+        );
+    }
+    for (guid, adapter) in &store.adapters {
+        if guid != &normalize_adapter_id(&adapter.interface_guid)
+            || !valid_guid(guid)
+            || !valid_text(&adapter.pnp_device_id, 512)
+            || !valid_text(&adapter.mac_address, 32)
+            || !valid_text(&adapter.last_known_name, 256)
+            || !valid_text(&adapter.captured_at, 64)
+            || adapter.properties.is_empty()
+        {
+            return Err("Не подтверждена идентичность Ethernet-адаптера в журнале".into());
+        }
+        for (keyword, prop) in &adapter.properties {
+            if keyword != &prop.registry_keyword
+                || !is_target_keyword(keyword)
+                || !valid_values(&prop.original_registry_value)
+                || !valid_values(&prop.applied_registry_value)
+                || prop
+                    .original_display_value
+                    .as_deref()
+                    .is_some_and(|s| !valid_text(s, 128))
+                || prop
+                    .applied_display_value
+                    .as_deref()
+                    .is_none_or(|s| !valid_text(s, 128))
+                || (prop.original_registry_value.is_none() && prop.original_display_value.is_none())
+            {
+                return Err("Недопустимый параметр Ethernet в системном журнале".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_store(raw: &[u8]) -> Result<NetworkOptimizerBackupStore, String> {
+    if raw.len() > MAX_JOURNAL_BYTES {
+        return Err("Системный журнал сети превышает допустимый размер".into());
+    }
+    let store = serde_json::from_slice(raw)
+        .map_err(|e| format!("Повреждённый журнал сети оставлен без перезаписи: {e}"))?;
+    validate_store(&store)?;
+    Ok(store)
+}
+
+fn adapter_property_matches(
+    current: &LiveAdapterProperty,
+    registry: &Option<Vec<String>>,
+    display: &Option<String>,
+) -> bool {
+    registry
+        .as_ref()
+        .is_none_or(|value| current.registry_value.as_ref() == Some(value))
+        && display
+            .as_ref()
+            .is_none_or(|value| current.display_value.as_ref() == Some(value))
 }
 
 fn is_property_already_tuned(prop: &LiveAdapterProperty) -> bool {
@@ -173,18 +275,34 @@ pub trait NetworkOptimizerBackend: Send + Sync {
     fn list_active_ethernet_adapters(&self) -> Result<Vec<LiveEthernetAdapter>, String>;
     fn set_adapter_property(
         &self,
-        interface_guid: &str,
-        registry_keyword: &str,
-        registry_value: Option<&[String]>,
-        display_value: Option<&str>,
-    ) -> Result<(), String>;
+        adapter: &AdapterTuningBackup,
+        property: &AdapterPropertyBackup,
+        restoring: bool,
+    ) -> Result<Option<Vec<String>>, String>;
 }
 
 pub struct WindowsNetworkOptimizerBackend;
 
+fn network_process_output(out: crate::bounded_process::Output) -> Result<String, String> {
+    if out.timed_out {
+        return Err("Истекло время ожидания сетевой операции PowerShell".into());
+    }
+    if out.stdout_truncated || out.stderr_truncated {
+        return Err("PowerShell вернул неполный результат сетевой операции".into());
+    }
+    if out.exit_code == Some(0) {
+        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+    }
+    let error = String::from_utf8_lossy(&out.stderr);
+    if error.trim().is_empty() {
+        return Err(format!("PowerShell завершился с кодом {:?}", out.exit_code));
+    }
+    Err(error.trim().to_owned())
+}
+
 impl WindowsNetworkOptimizerBackend {
     fn run_powershell(script: &str, envs: &[(&str, &str)]) -> Result<String, String> {
-        let mut cmd = Command::new("powershell.exe");
+        let mut cmd = crate::windows_host::system_command("powershell.exe");
         cmd.args([
             "-NoLogo",
             "-NoProfile",
@@ -201,21 +319,9 @@ impl WindowsNetworkOptimizerBackend {
         #[cfg(target_os = "windows")]
         cmd.creation_flags(CREATE_NO_WINDOW);
 
-        let out = cmd
-            .output()
-            .map_err(|e| format!("Не удалось запустить PowerShell: {e}"))?;
-        if out.status.success() {
-            Ok(String::from_utf8_lossy(&out.stdout).to_string())
-        } else {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let msg = if !err.is_empty() { err } else { stdout };
-            Err(if msg.is_empty() {
-                format!("PowerShell завершился с кодом {:?}", out.status.code())
-            } else {
-                msg
-            })
-        }
+        let out =
+            crate::bounded_process::run(cmd, std::time::Duration::from_secs(20), 1024 * 1024)?;
+        network_process_output(out)
     }
 
     #[cfg(target_os = "windows")]
@@ -290,9 +396,9 @@ impl NetworkOptimizerBackend for WindowsNetworkOptimizerBackend {
 $adapters = @()
 Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' } | ForEach-Object {
   $guid = ([string]$_.InterfaceGuid).Trim()
-  if (-not $guid) { $guid = ([string]$_.Name).Trim() }
+  if (-not $guid) { return }
   $props = @()
-  Get-NetAdapterAdvancedProperty -Name $_.Name -ErrorAction SilentlyContinue | ForEach-Object {
+  Get-NetAdapterAdvancedProperty -Name ([WildcardPattern]::Escape($_.Name)) -ErrorAction SilentlyContinue | ForEach-Object {
     $kw = [string]$_.RegistryKeyword
     if ($kw -match 'EEE|GreenEthernet|InterruptModeration') {
       $regVals = $null
@@ -347,149 +453,202 @@ ConvertTo-Json -InputObject @($adapters) -Depth 6 -Compress
 
     fn set_adapter_property(
         &self,
-        interface_guid: &str,
-        registry_keyword: &str,
-        registry_value: Option<&[String]>,
-        display_value: Option<&str>,
-    ) -> Result<(), String> {
+        adapter: &AdapterTuningBackup,
+        property: &AdapterPropertyBackup,
+        restoring: bool,
+    ) -> Result<Option<Vec<String>>, String> {
+        let (expected_registry, expected_display, registry_value, display_value) = if restoring {
+            (
+                &property.applied_registry_value,
+                &property.applied_display_value,
+                &property.original_registry_value,
+                &property.original_display_value,
+            )
+        } else {
+            (
+                &property.original_registry_value,
+                &property.original_display_value,
+                &property.applied_registry_value,
+                &property.applied_display_value,
+            )
+        };
         let reg_json = match registry_value {
             Some(vals) => serde_json::to_string(vals)
                 .map_err(|e| format!("Ошибка сериализации RegistryValue: {e}"))?,
             None => String::new(),
         };
-        let disp = display_value.unwrap_or("");
+        let disp = display_value.as_deref().unwrap_or("");
+        let expected_json = expected_registry
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .unwrap_or_default();
         let script = r#"
 $ErrorActionPreference = 'Stop'
 $guid = $env:NEXUS_OPT_GUID
 $kw = $env:NEXUS_OPT_KEYWORD
 $disp = $env:NEXUS_OPT_DISP
 $regJson = $env:NEXUS_OPT_REG_JSON
+$expected = $env:NEXUS_OPT_EXPECTED
+$expectedDisplay = $env:NEXUS_OPT_EXPECTED_DISPLAY
 
 $adapter = Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object {
-  ([string]$_.InterfaceGuid).Trim().Equals($guid, 'OrdinalIgnoreCase') -or
-  ([string]$_.Name).Trim().Equals($guid, 'OrdinalIgnoreCase')
+  ([string]$_.InterfaceGuid).Trim().Equals($guid, 'OrdinalIgnoreCase')
 } | Select-Object -First 1
 
-if (-not $adapter) {
-  throw "Адаптер '$guid' не найден или отключён"
+if (-not $adapter -or
+    -not ([string]$adapter.PnPDeviceID).Equals($env:NEXUS_OPT_PNP, 'OrdinalIgnoreCase') -or
+    -not ([string]$adapter.MacAddress).Equals($env:NEXUS_OPT_MAC, 'OrdinalIgnoreCase')) {
+  throw "Не подтверждена идентичность сетевого адаптера"
 }
 
-if ($disp) {
-  try {
-    Set-NetAdapterAdvancedProperty -Name $adapter.Name -RegistryKeyword $kw -DisplayValue $disp -NoRestart -ErrorAction Stop
-    exit 0
-  } catch {
-    if (-not $regJson) { throw }
-  }
+$adapterName = [WildcardPattern]::Escape($adapter.Name)
+$current = Get-NetAdapterAdvancedProperty -Name $adapterName -RegistryKeyword $kw -ErrorAction Stop
+if (@($current).Count -ne 1 -or
+    ($expectedDisplay -and ([string]$current.DisplayValue -cne $expectedDisplay)) -or
+    ($expected -and ((@($current.RegistryValue) -join ',') -cne (@(ConvertFrom-Json $expected) -join ',')))) {
+  throw "Параметр Ethernet изменился, запись прервана"
 }
-
 if ($regJson) {
   $vals = @(ConvertFrom-Json $regJson)
-  Set-NetAdapterAdvancedProperty -Name $adapter.Name -RegistryKeyword $kw -RegistryValue $vals -NoRestart -ErrorAction Stop
-  exit 0
+  Set-NetAdapterAdvancedProperty -Name $adapterName -RegistryKeyword $kw -RegistryValue $vals -NoRestart -ErrorAction Stop
+} elseif ($disp) {
+  Set-NetAdapterAdvancedProperty -Name $adapterName -RegistryKeyword $kw -DisplayValue $disp -NoRestart -ErrorAction Stop
+} else {
+  throw "Отсутствует подтверждённое значение параметра Ethernet"
 }
 
-throw "Отсутствует значение для применения параметра '$kw'"
+$current = Get-NetAdapterAdvancedProperty -Name $adapterName -RegistryKeyword $kw -ErrorAction Stop
+if (@($current).Count -ne 1) { throw "Не удалось перепроверить параметр Ethernet" }
+if ($regJson -and ((@($current.RegistryValue) -join ',') -cne ($vals -join ','))) {
+  throw "Драйвер не подтвердил сохранение указанного параметра"
+}
+if (-not $regJson -and ([string]$current.DisplayValue -cne $disp)) {
+  throw "Драйвер не подтвердил сохранение указанного параметра"
+}
+if ($null -eq $current.RegistryValue -or @($current.RegistryValue).Count -eq 0) {
+  'null'
+} else {
+  ConvertTo-Json -InputObject @($current.RegistryValue | ForEach-Object { [string]$_ }) -Compress
+}
+
 "#;
-        Self::run_powershell(
+        let confirmed = Self::run_powershell(
             script,
             &[
-                ("NEXUS_OPT_GUID", interface_guid),
-                ("NEXUS_OPT_KEYWORD", registry_keyword),
+                ("NEXUS_OPT_GUID", &adapter.interface_guid),
+                ("NEXUS_OPT_KEYWORD", &property.registry_keyword),
+                ("NEXUS_OPT_PNP", &adapter.pnp_device_id),
+                ("NEXUS_OPT_MAC", &adapter.mac_address),
+                ("NEXUS_OPT_EXPECTED", &expected_json),
+                (
+                    "NEXUS_OPT_EXPECTED_DISPLAY",
+                    expected_display.as_deref().unwrap_or(""),
+                ),
                 ("NEXUS_OPT_DISP", disp),
                 ("NEXUS_OPT_REG_JSON", &reg_json),
             ],
-        )
-        .map(|_| ())
+        )?;
+        serde_json::from_str(confirmed.trim())
+            .map_err(|e| format!("Не удалось подтвердить текущее значение параметра Ethernet: {e}"))
     }
-}
-
-pub fn default_backup_path() -> PathBuf {
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        if !appdata.trim().is_empty() {
-            return PathBuf::from(appdata)
-                .join("nexus")
-                .join("network_optimizer_backup.json");
-        }
-    }
-    PathBuf::from("nexus-data").join("network_optimizer_backup.json")
 }
 
 pub struct NetworkOptimizerManager {
-    backup_path: PathBuf,
+    #[cfg(test)]
+    fixture_path: Option<PathBuf>,
     backend: Arc<dyn NetworkOptimizerBackend>,
     op_lock: Mutex<()>,
 }
 
 impl NetworkOptimizerManager {
     pub fn new() -> Self {
-        Self::with_path_and_backend(
-            default_backup_path(),
-            Arc::new(WindowsNetworkOptimizerBackend),
-        )
+        Self {
+            #[cfg(test)]
+            fixture_path: None,
+            backend: Arc::new(WindowsNetworkOptimizerBackend),
+            op_lock: Mutex::new(()),
+        }
     }
 
-    pub fn with_path_and_backend(
-        backup_path: PathBuf,
-        backend: Arc<dyn NetworkOptimizerBackend>,
-    ) -> Self {
+    #[cfg(test)]
+    pub fn with_path_and_backend(path: PathBuf, backend: Arc<dyn NetworkOptimizerBackend>) -> Self {
         Self {
-            backup_path,
+            fixture_path: Some(path),
             backend,
             op_lock: Mutex::new(()),
         }
     }
 
     fn load_store(&self) -> Result<NetworkOptimizerBackupStore, String> {
-        if !self.backup_path.exists() {
-            return Ok(NetworkOptimizerBackupStore {
-                version: 1,
-                packet_priority: None,
-                adapters: HashMap::new(),
-            });
+        #[cfg(test)]
+        if let Some(path) = &self.fixture_path {
+            use std::io::Read;
+            let raw = match fs::File::open(path) {
+                Ok(file) => {
+                    let mut raw = Vec::new();
+                    file.take(MAX_JOURNAL_BYTES as u64 + 1)
+                        .read_to_end(&mut raw)
+                        .map_err(|e| e.to_string())?;
+                    Some(raw)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.to_string()),
+            };
+            return Self::decode(raw);
         }
-        let raw = fs::read_to_string(&self.backup_path).map_err(|e| {
-            format!(
-                "Не удалось прочитать файл резервной копии Network Optimizer ({}): {e}",
-                self.backup_path.display()
-            )
-        })?;
-        serde_json::from_str::<NetworkOptimizerBackupStore>(&raw).map_err(|e| {
-            format!(
-                "Файл резервной копии Network Optimizer повреждён и оставлен без перезаписи ({}): {e}",
-                self.backup_path.display()
-            )
+        #[cfg(windows)]
+        return Self::decode(crate::network_journal::read()?);
+        #[cfg(not(windows))]
+        Err("Системный журнал Network Optimizer доступен только в Windows".into())
+    }
+
+    fn decode(bytes: Option<Vec<u8>>) -> Result<NetworkOptimizerBackupStore, String> {
+        bytes.as_deref().map(parse_store).unwrap_or_else(|| {
+            Ok(NetworkOptimizerBackupStore {
+                version: JOURNAL_VERSION,
+                ..Default::default()
+            })
         })
     }
 
     fn save_store(&self, store: &NetworkOptimizerBackupStore) -> Result<(), String> {
-        if store.packet_priority.is_none() && store.adapters.is_empty() {
-            if self.backup_path.exists() {
-                fs::remove_file(&self.backup_path)
-                    .map_err(|e| format!("Не удалось удалить пустой файл резервной копии: {e}"))?;
-            }
-            return Ok(());
+        validate_store(store)?;
+        let bytes = serde_json::to_vec(store).map_err(|e| e.to_string())?;
+        if bytes.len() > MAX_JOURNAL_BYTES {
+            return Err("Системный журнал сети превышает лимит записи".into());
         }
-
-        if let Some(parent) = self.backup_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("Не удалось создать папку резервных копий сети: {e}"))?;
+        #[cfg(test)]
+        if let Some(path) = &self.fixture_path {
+            if store.packet_priority.is_none() && store.adapters.is_empty() {
+                return match fs::remove_file(path) {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(error) => Err(error.to_string()),
+                };
             }
+            return crate::aurora_core::atomic_file(path, &bytes, true).map_err(|e| e.to_string());
         }
-        let mut to_write = store.clone();
-        to_write.version = 1;
-        let body = serde_json::to_string_pretty(&to_write)
-            .map_err(|e| format!("Не удалось сериализовать резервную копию сети: {e}"))?;
+        #[cfg(windows)]
+        return crate::network_journal::write(bytes);
+        #[cfg(not(windows))]
+        Err("Системный журнал Network Optimizer доступен только в Windows".into())
+    }
 
-        let tmp = self.backup_path.with_extension("json.tmp");
-        fs::write(&tmp, &body)
-            .map_err(|e| format!("Не удалось записать временный файл резервной копии: {e}"))?;
-        if let Err(rename_err) = fs::rename(&tmp, &self.backup_path) {
-            let _ = fs::remove_file(&tmp);
-            fs::write(&self.backup_path, &body).map_err(|e| {
-                format!("Не удалось атомарно сохранить резервную копию ({rename_err}; {e})")
-            })?;
+    #[cfg(windows)]
+    fn registry_guard(&self) -> Result<Option<crate::network_journal::RegistryGuard>, String> {
+        #[cfg(test)]
+        if self.fixture_path.is_some() {
+            return Ok(None);
+        }
+        crate::network_journal::RegistryGuard::acquire().map(Some)
+    }
+
+    fn write_dword_verified(&self, name: &str, value: &SavedRegDword) -> Result<(), String> {
+        self.backend.write_mm_dword(name, value)?;
+        if self.backend.read_mm_dword(name)? != *value {
+            return Err(format!("Windows не подтвердила запись {name}"));
         }
         Ok(())
     }
@@ -502,7 +661,7 @@ impl NetworkOptimizerManager {
 
     pub fn set_packet_priority(&self, enabled: bool) -> Result<String, String> {
         if !self.backend.is_elevated_admin() {
-            return Err("Требуются права Администратора (кнопка в шапке)".to_string());
+            return Err("Требуются подтверждённые права администратора Windows".to_string());
         }
 
         let _lock = self
@@ -510,13 +669,24 @@ impl NetworkOptimizerManager {
             .lock()
             .map_err(|_| "Менеджер сетевых настроек заблокирован".to_string())?;
 
+        #[cfg(windows)]
+        let _registry = self.registry_guard()?;
         let mut store = self.load_store()?;
 
         if enabled {
             let orig_nti = self.backend.read_mm_dword("NetworkThrottlingIndex")?;
             let orig_sr = self.backend.read_mm_dword("SystemResponsiveness")?;
 
+            if orig_nti == SavedRegDword::Present(u32::MAX)
+                && orig_sr == SavedRegDword::Present(0)
+                && store.packet_priority.is_none()
+            {
+                return Err("Приоритет уже настроен, а его исходные значения не подтверждены системным журналом.".into());
+            }
             let had_existing_backup = store.packet_priority.is_some();
+            if had_existing_backup {
+                return Err("Уже есть незакрытое изменение приоритета. Сначала проверьте и восстановите исходное состояние.".into());
+            }
             if store.packet_priority.is_none() {
                 store.packet_priority = Some(PacketPriorityBackup {
                     captured_at: self.backend.now_timestamp(),
@@ -527,44 +697,54 @@ impl NetworkOptimizerManager {
             }
 
             if let Err(err1) = self
-                .backend
-                .write_mm_dword("NetworkThrottlingIndex", &SavedRegDword::Present(u32::MAX))
+                .write_dword_verified("NetworkThrottlingIndex", &SavedRegDword::Present(u32::MAX))
             {
-                if !had_existing_backup {
+                if self
+                    .backend
+                    .read_mm_dword("NetworkThrottlingIndex")
+                    .ok()
+                    .as_ref()
+                    == Some(&orig_nti)
+                {
                     store.packet_priority = None;
-                    let _ = self.save_store(&store);
+                    self.save_store(&store).map_err(|e| {
+                        format!("Операция не завершена, журнал не подтверждён: {e}")
+                    })?;
                 }
                 return Err(format!("Ошибка включения приоритета пакетов: {err1}"));
             }
 
-            if let Err(err2) = self
-                .backend
-                .write_mm_dword("SystemResponsiveness", &SavedRegDword::Present(0))
+            if let Err(err2) =
+                self.write_dword_verified("SystemResponsiveness", &SavedRegDword::Present(0))
             {
                 // Транзакционный откат первого параметра при сбое второго
                 let saved_nti = store
                     .packet_priority
                     .as_ref()
                     .and_then(|b| b.network_throttling_index.clone())
-                    .unwrap_or(orig_nti);
-                match self
-                    .backend
-                    .write_mm_dword("NetworkThrottlingIndex", &saved_nti)
-                {
+                    .unwrap_or(orig_nti.clone());
+                match self.write_dword_verified("NetworkThrottlingIndex", &saved_nti) {
                     Ok(()) => {
-                        if !had_existing_backup {
+                        if self
+                            .backend
+                            .read_mm_dword("SystemResponsiveness")
+                            .ok()
+                            .as_ref()
+                            == Some(&orig_sr)
+                        {
                             store.packet_priority = None;
-                            let _ = self.save_store(&store);
+                            self.save_store(&store).map_err(|e| {
+                                format!("Операция не завершена, журнал не подтверждён: {e}")
+                            })?;
                         }
                         return Err(format!(
                             "Частичный сбой настройки SystemResponsiveness ({err2}). Параметр NetworkThrottlingIndex успешно откачен к исходному состоянию."
                         ));
                     }
                     Err(rb_err) => {
-                        if let Some(ref mut b) = store.packet_priority {
-                            b.system_responsiveness = None;
-                        }
-                        let _ = self.save_store(&store);
+                        self.save_store(&store).map_err(|e| {
+                            format!("Операция не завершена, журнал не подтверждён: {e}")
+                        })?;
                         return Err(format!(
                             "Частичный сбой: NetworkThrottlingIndex изменён, SystemResponsiveness не применён ({err2}), откат не удался ({rb_err}). Резервная копия сохранена."
                         ));
@@ -579,19 +759,43 @@ impl NetworkOptimizerManager {
         } else {
             let Some(mut backup) = store.packet_priority.take() else {
                 return Err(
-                    "Резервная копия исходных параметров мультимедиа не найдена — AURORA не заменяет системные настройки произвольными значениями"
+                    "Нет доверенной резервной копии. Записи предыдущих версий из профиля не используются для изменения сети."
                         .to_string(),
                 );
             };
 
+            for (name, original, applied) in [
+                (
+                    "NetworkThrottlingIndex",
+                    backup.network_throttling_index.clone(),
+                    u32::MAX,
+                ),
+                (
+                    "SystemResponsiveness",
+                    backup.system_responsiveness.clone(),
+                    0,
+                ),
+            ] {
+                if let Some(original) = original {
+                    let live = self.backend.read_mm_dword(name)?;
+                    if live == original {
+                        if name == "NetworkThrottlingIndex" {
+                            backup.network_throttling_index = None;
+                        } else {
+                            backup.system_responsiveness = None;
+                        }
+                    } else if live != SavedRegDword::Present(applied) {
+                        return Err(format!(
+                            "Конфликт восстановления: состояние {name} изменилось после оптимизации"
+                        ));
+                    }
+                }
+            }
             let mut restored: Vec<&str> = Vec::new();
             let mut failed: Vec<String> = Vec::new();
 
             if let Some(ref orig_nti) = backup.network_throttling_index {
-                match self
-                    .backend
-                    .write_mm_dword("NetworkThrottlingIndex", orig_nti)
-                {
+                match self.write_dword_verified("NetworkThrottlingIndex", orig_nti) {
                     Ok(()) => {
                         backup.network_throttling_index = None;
                         restored.push("NetworkThrottlingIndex");
@@ -601,7 +805,7 @@ impl NetworkOptimizerManager {
             }
 
             if let Some(ref orig_sr) = backup.system_responsiveness {
-                match self.backend.write_mm_dword("SystemResponsiveness", orig_sr) {
+                match self.write_dword_verified("SystemResponsiveness", orig_sr) {
                     Ok(()) => {
                         backup.system_responsiveness = None;
                         restored.push("SystemResponsiveness");
@@ -613,7 +817,7 @@ impl NetworkOptimizerManager {
             if backup.network_throttling_index.is_some() || backup.system_responsiveness.is_some() {
                 store.packet_priority = Some(backup);
             }
-            let save_res = self.save_store(&store);
+            self.save_store(&store)?;
 
             if !failed.is_empty() {
                 return Err(format!(
@@ -626,7 +830,6 @@ impl NetworkOptimizerManager {
                     failed.join("; ")
                 ));
             }
-            save_res?;
 
             Ok(format!(
                 "Восстановлены исходные системные значения: {}",
@@ -662,6 +865,7 @@ impl NetworkOptimizerManager {
             .filter(|a| !a.properties.is_empty())
             .count();
         Ok(NetworkOptimizerStatus {
+            can_modify: self.backend.is_elevated_admin(),
             packet_priority_enabled,
             packet_priority_has_backup: store.packet_priority.is_some(),
             ethernet_tuned,
@@ -672,7 +876,7 @@ impl NetworkOptimizerManager {
 
     pub fn tune_ethernet_adapter(&self) -> Result<String, String> {
         if !self.backend.is_elevated_admin() {
-            return Err("Требуются права Администратора (кнопка в шапке)".to_string());
+            return Err("Требуются подтверждённые права администратора Windows".to_string());
         }
 
         let _lock = self
@@ -680,6 +884,8 @@ impl NetworkOptimizerManager {
             .lock()
             .map_err(|_| "Менеджер сетевых настроек заблокирован".to_string())?;
 
+        #[cfg(windows)]
+        let _registry = self.registry_guard()?;
         let mut store = self.load_store()?;
         let live_adapters = self.backend.list_active_ethernet_adapters()?;
 
@@ -687,9 +893,7 @@ impl NetworkOptimizerManager {
             guid: String,
             adapter_name: String,
             keyword: String,
-            target_display: String,
             backup: AdapterPropertyBackup,
-            newly_backed_up: bool,
         }
 
         let mut plan: Vec<PlannedChange> = Vec::new();
@@ -697,7 +901,10 @@ impl NetworkOptimizerManager {
 
         for adapter in &live_adapters {
             let guid = normalize_adapter_id(&adapter.interface_guid);
-            if guid.is_empty() {
+            if !valid_guid(&guid)
+                || adapter.pnp_device_id.is_empty()
+                || adapter.mac_address.is_empty()
+            {
                 continue;
             }
             for prop in &adapter.properties {
@@ -725,12 +932,11 @@ impl NetworkOptimizerManager {
                             properties: HashMap::new(),
                         });
 
-                entry.last_known_name = adapter.name.clone();
-                if !adapter.pnp_device_id.is_empty() {
-                    entry.pnp_device_id = adapter.pnp_device_id.clone();
+                if !adapter_matches_hardware(entry, adapter)
+                    || entry.properties.contains_key(&prop.registry_keyword)
+                {
+                    return Err("Незакрытый или конфликтующий журнал Ethernet. Сначала проверьте существующие изменения.".into());
                 }
-
-                let newly_backed_up = !entry.properties.contains_key(&prop.registry_keyword);
                 let backup = entry
                     .properties
                     .entry(prop.registry_keyword.clone())
@@ -748,9 +954,7 @@ impl NetworkOptimizerManager {
                     guid: guid.clone(),
                     adapter_name: adapter.name.clone(),
                     keyword: prop.registry_keyword.clone(),
-                    target_display: choice,
                     backup,
-                    newly_backed_up,
                 });
             }
         }
@@ -758,7 +962,6 @@ impl NetworkOptimizerManager {
         if plan.is_empty() {
             // Очистим пустые записи адаптеров если ничего не запланировано и не было старых свойств
             store.adapters.retain(|_, a| !a.properties.is_empty());
-            let _ = self.save_store(&store);
             return Err(
                 "У активных физических Ethernet-адаптеров не найдены неизменённые параметры EEE, Green Ethernet или Interrupt Moderation"
                     .to_string(),
@@ -770,14 +973,26 @@ impl NetworkOptimizerManager {
 
         let mut applied: Vec<PlannedChange> = Vec::new();
         let mut iter = plan.into_iter();
-        while let Some(item) = iter.next() {
+        while let Some(mut item) = iter.next() {
             match self.backend.set_adapter_property(
-                &item.guid,
-                &item.keyword,
-                None,
-                Some(&item.target_display),
+                store
+                    .adapters
+                    .get(&item.guid)
+                    .ok_or("Нет записи адаптера в системном журнале")?,
+                &item.backup,
+                false,
             ) {
-                Ok(()) => {
+                Ok(registry) => {
+                    item.backup.applied_registry_value = registry;
+                    let saved = store
+                        .adapters
+                        .get_mut(&item.guid)
+                        .and_then(|a| a.properties.get_mut(&item.keyword))
+                        .ok_or("Нет точки восстановления только что изменённого свойства")?;
+                    saved.applied_registry_value = item.backup.applied_registry_value.clone();
+                    self.save_store(&store).map_err(|error| format!(
+                        "Параметр изменился, но журнал результата не сохранён: {error}. Исходный снимок сохранён; состояние требует проверки."
+                    ))?;
                     applied.push(item);
                 }
                 Err(apply_err) => {
@@ -787,17 +1002,17 @@ impl NetworkOptimizerManager {
 
                     for prev in applied.iter().rev() {
                         match self.backend.set_adapter_property(
-                            &prev.guid,
-                            &prev.keyword,
-                            prev.backup.original_registry_value.as_deref(),
-                            prev.backup.original_display_value.as_deref(),
+                            store
+                                .adapters
+                                .get(&prev.guid)
+                                .ok_or("Нет записи адаптера для отката")?,
+                            &prev.backup,
+                            true,
                         ) {
-                            Ok(()) => {
+                            Ok(_) => {
                                 rolled_back.push(format!("{}/{}", prev.adapter_name, prev.keyword));
-                                if prev.newly_backed_up {
-                                    if let Some(ad) = store.adapters.get_mut(&prev.guid) {
-                                        ad.properties.remove(&prev.keyword);
-                                    }
+                                if let Some(ad) = store.adapters.get_mut(&prev.guid) {
+                                    ad.properties.remove(&prev.keyword);
                                 }
                             }
                             Err(rb_err) => {
@@ -809,16 +1024,36 @@ impl NetworkOptimizerManager {
                         }
                     }
 
-                    // Удаляем из резервной копии текущий элемент и все ещё не запускавшиеся элементы, если они были добавлены только в этой транзакции
-                    for unapplied in std::iter::once(item).chain(iter) {
-                        if unapplied.newly_backed_up {
-                            if let Some(ad) = store.adapters.get_mut(&unapplied.guid) {
-                                ad.properties.remove(&unapplied.keyword);
+                    // An error can follow a completed write. Keep uncertain fields in the journal.
+                    if let Ok(snapshot) = self.backend.list_active_ethernet_adapters() {
+                        for unapplied in std::iter::once(item).chain(iter) {
+                            let Some(record) = store.adapters.get_mut(&unapplied.guid) else {
+                                continue;
+                            };
+                            let unchanged = snapshot
+                                .iter()
+                                .find(|live| adapter_matches_hardware(record, live))
+                                .and_then(|live| {
+                                    live.properties
+                                        .iter()
+                                        .find(|prop| prop.registry_keyword == unapplied.keyword)
+                                })
+                                .is_some_and(|prop| {
+                                    adapter_property_matches(
+                                        prop,
+                                        &unapplied.backup.original_registry_value,
+                                        &unapplied.backup.original_display_value,
+                                    )
+                                });
+                            if unchanged {
+                                record.properties.remove(&unapplied.keyword);
                             }
                         }
                     }
                     store.adapters.retain(|_, a| !a.properties.is_empty());
-                    let _ = self.save_store(&store);
+                    self.save_store(&store).map_err(|e| {
+                        format!("Операция не завершена, журнал не подтверждён: {e}")
+                    })?;
 
                     let last_err_detail = rolled_back.join(", ");
                     return Err(format!(
@@ -849,7 +1084,7 @@ impl NetworkOptimizerManager {
             return self.tune_ethernet_adapter();
         }
         if !self.backend.is_elevated_admin() {
-            return Err("Требуются права Администратора (кнопка в шапке)".to_string());
+            return Err("Требуются подтверждённые права администратора Windows".to_string());
         }
 
         let _lock = self
@@ -857,6 +1092,8 @@ impl NetworkOptimizerManager {
             .lock()
             .map_err(|_| "Менеджер сетевых настроек заблокирован".to_string())?;
 
+        #[cfg(windows)]
+        let _registry = self.registry_guard()?;
         let mut store = self.load_store()?;
         if store.adapters.is_empty() {
             return Err(
@@ -901,13 +1138,41 @@ impl NetworkOptimizerManager {
                 let Some(prop_backup) = adapter_backup.properties.get(&kw).cloned() else {
                     continue;
                 };
-                match self.backend.set_adapter_property(
-                    &guid,
-                    &kw,
-                    prop_backup.original_registry_value.as_deref(),
-                    prop_backup.original_display_value.as_deref(),
+                let current = live
+                    .properties
+                    .iter()
+                    .find(|property| property.registry_keyword == kw);
+                let Some(current) = current else {
+                    failed_labels.push(format!("{}/{}: параметр отсутствует", live.name, kw));
+                    continue;
+                };
+                if adapter_property_matches(
+                    current,
+                    &prop_backup.original_registry_value,
+                    &prop_backup.original_display_value,
                 ) {
-                    Ok(()) => {
+                    adapter_backup.properties.remove(&kw);
+                    restored_labels.push(format!("{}/{}", live.name, kw));
+                    continue;
+                }
+                if current.registry_value != prop_backup.applied_registry_value
+                    || !adapter_property_matches(
+                        current,
+                        &prop_backup.applied_registry_value,
+                        &prop_backup.applied_display_value,
+                    )
+                {
+                    failed_labels.push(format!(
+                        "{}/{}: текущее значение отличается от применённого",
+                        live.name, kw
+                    ));
+                    continue;
+                }
+                match self
+                    .backend
+                    .set_adapter_property(adapter_backup, &prop_backup, true)
+                {
+                    Ok(_) => {
                         adapter_backup.properties.remove(&kw);
                         restored_labels.push(format!("{}/{}", live.name, kw));
                     }
@@ -919,7 +1184,7 @@ impl NetworkOptimizerManager {
         }
 
         store.adapters.retain(|_, a| !a.properties.is_empty());
-        let save_res = self.save_store(&store);
+        self.save_store(&store)?;
 
         if !failed_labels.is_empty() || !missing_or_replaced.is_empty() {
             return Err(format!(
@@ -942,7 +1207,6 @@ impl NetworkOptimizerManager {
             ));
         }
 
-        save_res?;
         Ok(format!(
             "Восстановлены исходные параметры адаптера ({}): {}",
             restored_labels.len(),
@@ -1020,11 +1284,10 @@ mod tests {
 
         fn set_adapter_property(
             &self,
-            interface_guid: &str,
-            registry_keyword: &str,
-            registry_value: Option<&[String]>,
-            display_value: Option<&str>,
-        ) -> Result<(), String> {
+            adapter_identity: &AdapterTuningBackup,
+            property: &AdapterPropertyBackup,
+            restoring: bool,
+        ) -> Result<Option<Vec<String>>, String> {
             {
                 let mut calls = self.prop_set_calls.lock().unwrap();
                 *calls += 1;
@@ -1035,8 +1298,8 @@ mod tests {
                 }
             }
             let key = (
-                normalize_adapter_id(interface_guid),
-                registry_keyword.to_string(),
+                normalize_adapter_id(&adapter_identity.interface_guid),
+                property.registry_keyword.clone(),
             );
             if let Some(err) = self.fail_prop_set.lock().unwrap().get(&key) {
                 return Err(err.clone());
@@ -1047,18 +1310,39 @@ mod tests {
                 .iter_mut()
                 .find(|a| normalize_adapter_id(&a.interface_guid) == key.0)
                 .ok_or_else(|| "adapter not found".to_string())?;
+            if !adapter_matches_hardware(adapter_identity, adapter) {
+                return Err("mock device conflict".into());
+            }
             let prop = adapter
                 .properties
                 .iter_mut()
-                .find(|p| p.registry_keyword == registry_keyword)
+                .find(|p| p.registry_keyword == property.registry_keyword)
                 .ok_or_else(|| "property not found".to_string())?;
-            if let Some(disp) = display_value {
-                prop.display_value = Some(disp.to_string());
+            let (before_registry, before_display, after_registry, after_display) = if restoring {
+                (
+                    &property.applied_registry_value,
+                    &property.applied_display_value,
+                    &property.original_registry_value,
+                    &property.original_display_value,
+                )
+            } else {
+                (
+                    &property.original_registry_value,
+                    &property.original_display_value,
+                    &property.applied_registry_value,
+                    &property.applied_display_value,
+                )
+            };
+            if !adapter_property_matches(prop, before_registry, before_display) {
+                return Err("mock parameter conflict".into());
             }
-            if let Some(reg) = registry_value {
-                prop.registry_value = Some(reg.to_vec());
+            if let Some(display) = after_display {
+                prop.display_value = Some(display.clone());
             }
-            Ok(())
+            if let Some(registry) = after_registry {
+                prop.registry_value = Some(registry.clone());
+            }
+            Ok(prop.registry_value.clone())
         }
     }
 
@@ -1080,6 +1364,94 @@ mod tests {
     impl Drop for TempDir {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn network_optimizer_rejects_timeout_and_incomplete_output() {
+        let output = |timed_out, stdout_truncated, stderr_truncated, exit_code| {
+            crate::bounded_process::Output {
+                exit_code: Some(exit_code),
+                timed_out,
+                stdout_truncated,
+                stderr_truncated,
+                stdout: b"synthetic".to_vec(),
+                stderr: Vec::new(),
+            }
+        };
+        assert!(network_process_output(output(true, false, false, 0)).is_err());
+        assert!(network_process_output(output(false, true, false, 0)).is_err());
+        assert!(network_process_output(output(false, false, true, 0)).is_err());
+        assert!(network_process_output(output(false, false, false, 1)).is_err());
+        assert_eq!(
+            network_process_output(output(false, false, false, 0)).unwrap(),
+            "synthetic"
+        );
+    }
+
+    #[test]
+    fn network_optimizer_rejects_legacy_and_conflict_before_mutation() {
+        let dir = TempDir::new("provenance");
+        let path = dir.0.join("network_optimizer_backup.json");
+        let backend = Arc::new(MockNetBackend::new());
+        let manager = NetworkOptimizerManager::with_path_and_backend(path.clone(), backend.clone());
+        let old = br#"{"version":1,"packet_priority":null,"adapters":{}}"#;
+        fs::write(&path, old).unwrap();
+        assert!(manager.set_packet_priority(false).is_err());
+        assert_eq!(fs::read(&path).unwrap(), old);
+        fs::remove_file(&path).unwrap();
+        manager.set_packet_priority(true).unwrap();
+        backend
+            .mm_values
+            .lock()
+            .unwrap()
+            .insert("SystemResponsiveness".into(), SavedRegDword::Present(37));
+        assert!(
+            manager
+                .set_packet_priority(false)
+                .unwrap_err()
+                .contains("Конфликт")
+        );
+        assert_eq!(
+            backend.read_mm_dword("NetworkThrottlingIndex").unwrap(),
+            SavedRegDword::Present(u32::MAX)
+        );
+        assert_eq!(
+            backend.read_mm_dword("SystemResponsiveness").unwrap(),
+            SavedRegDword::Present(37)
+        );
+        assert!(manager.load_store().unwrap().packet_priority.is_some());
+    }
+
+    #[test]
+    fn network_optimizer_failed_save_preserves_previous_journal() {
+        let dir = TempDir::new("journal");
+        let path = dir.0.join("network_optimizer_backup.json");
+        let backend = Arc::new(MockNetBackend::new());
+        let manager = NetworkOptimizerManager::with_path_and_backend(path.clone(), backend);
+        manager.set_packet_priority(true).unwrap();
+        let old = fs::read(&path).unwrap();
+        let mut invalid = manager.load_store().unwrap();
+        invalid
+            .packet_priority
+            .as_mut()
+            .unwrap()
+            .system_responsiveness = Some(SavedRegDword::Present(999));
+        assert!(manager.save_store(&invalid).is_err());
+        assert_eq!(fs::read(&path).unwrap(), old);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let lock = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&path)
+                .unwrap();
+            let mut valid = manager.load_store().unwrap();
+            valid.packet_priority.as_mut().unwrap().captured_at = "different".into();
+            assert!(manager.save_store(&valid).is_err());
+            assert_eq!(fs::read(&path).unwrap(), old);
+            drop(lock);
         }
     }
 
@@ -1194,8 +1566,8 @@ mod tests {
         let backup_path = dir.0.join("network_optimizer_backup.json");
         let backend = Arc::new(MockNetBackend::new());
 
-        let guid1 = "{AAAA-1111}".to_string();
-        let guid2 = "{BBBB-2222}".to_string();
+        let guid1 = "{AAAA1111-0000-0000-0000-000000000001}".to_string();
+        let guid2 = "{BBBB2222-0000-0000-0000-000000000002}".to_string();
         *backend.adapters.lock().unwrap() = vec![
             LiveEthernetAdapter {
                 interface_guid: guid1.clone(),

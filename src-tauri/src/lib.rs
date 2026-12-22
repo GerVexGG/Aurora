@@ -1,30 +1,56 @@
+mod verified_output;
+mod windows_host;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::VecDeque;
 use std::collections::{BinaryHeap, HashMap, HashSet};
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use sysinfo::{Disks, Networks, System};
+mod app_manager;
 mod archive;
+mod aurora_core;
+mod bounded_process;
+#[cfg(windows)]
+mod services_manager;
+use aurora_core::{
+    contracts::{
+        Category as CoreCategory, Error as CoreError, Kind as CoreKind, Outcome as CoreOutcome,
+    },
+    operations::{Done as CoreDone, Failure as CoreFailure, Ticket as CoreTicket},
+};
+#[cfg(windows)]
+mod cleanup_center;
+mod cleanup_fs;
 mod drop_server;
 mod gpu_fallback;
+mod hwmon_diagnostics;
+mod hwmon_protocol;
 mod net_monitor;
 mod net_optimizer;
+mod network_intelligence;
+#[cfg(windows)]
+mod network_journal;
 mod power_manager;
+mod process_intelligence;
 mod process_io;
 mod process_labels;
 mod profile;
 mod scripts;
 mod settings;
+mod startup;
 mod storage_index;
+mod storage_intelligence;
 mod storage_smart;
+mod system_diagnostics;
 mod telemetry;
+mod toolbox;
 
 use tauri::{Emitter, Manager, State};
 
@@ -46,7 +72,7 @@ const RUN_WOW64_KEY_PATH: &str = r"Software\WOW6432Node\Microsoft\Windows\Curren
 // Структура данных телеметрии Dashboard
 #[derive(Serialize)]
 pub struct SystemMetrics {
-    pub cpu_usage: f32,
+    pub cpu_usage: Option<f32>,
     pub ram_used_gb: f32,
     pub ram_total_gb: f32,
     pub ram_percentage: f32,
@@ -56,7 +82,7 @@ pub struct SystemMetrics {
     pub disk_total_gb: u64,
     pub net_rx_kbps: f32,
     pub net_tx_kbps: f32,
-    pub net_ping_ms: u32,
+    pub net_ping_ms: Option<u32>,
     pub net_ping_method: String,
     net_ping_sample: Option<ExternalRtt>,
 }
@@ -140,19 +166,33 @@ pub struct CoreTemp {
     pub temp_c: f32,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum CpuPackageUnavailable {
+    PawnioNotInstalled,
+    PawnioAccessDenied,
+    PawnioBlocked,
+    PawnioDeviceUnavailable,
+    SensorNoReading,
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct CpuTelemetry {
     pub name: String,
     pub package_temp_c: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package_temp_sensor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_temp_unavailable: Option<CpuPackageUnavailable>,
     pub max_core_temp_c: Option<f32>,
     pub avg_clock_mhz: Option<f32>,
     pub power_watts: Option<f32>,
     pub voltage_v: Option<f32>,
     pub core_temps: Vec<CoreTemp>,
     #[serde(default)]
-    pub usage_percent: f32,
+    pub usage_percent: Option<f32>,
     #[serde(default)]
     pub base_clock_mhz: Option<f32>,
     #[serde(default)]
@@ -233,13 +273,41 @@ pub struct StorageTempItem {
     pub name: String,
     pub temp_c: Option<f32>,
     pub used_percent: Option<f32>,
+    #[serde(default)]
+    pub device_id: Option<u32>,
+    #[serde(default)]
+    pub temperature_kind: Option<String>,
+    #[serde(default)]
+    pub temperature_source: Option<String>,
+    #[serde(default)]
+    pub temperature_channels: Vec<StorageTemperatureChannel>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct StorageTemperatureChannel {
+    pub index: u32,
+    pub name: String,
+    pub kind: String,
+    pub temp_c: f32,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct HardwareTelemetry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecar_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub libre_version: Option<String>,
     pub is_admin: bool,
     pub sidecar_online: bool,
     pub timestamp_ms: u64,
+    #[serde(default)]
+    pub protocol_version: u32,
+    #[serde(default)]
+    pub sample_sequence: u64,
+    #[serde(default)]
+    pub partial: bool,
+    #[serde(default)]
+    pub generation: u64,
     #[serde(default)]
     pub telemetry_stale: bool,
     #[serde(default)]
@@ -252,35 +320,6 @@ pub struct HardwareTelemetry {
     pub storage_temps: Vec<StorageTempItem>,
 }
 
-// Структуры модуля Cleanup Center (Безопасная очистка накопителя)
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct CleanupCategory {
-    pub id: String,
-    pub name: String,
-    pub description: String,
-    pub paths_hint: String,
-    pub size_bytes: u64,
-    pub files_count: u64,
-    pub requires_admin: bool,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct CleanupCategoryReport {
-    pub id: String,
-    pub name: String,
-    pub deleted_files: u64,
-    pub skipped_files: u64,
-    pub freed_bytes: u64,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct CleanupReport {
-    pub deleted_files_count: u64,
-    pub skipped_files_count: u64,
-    pub freed_bytes: u64,
-    pub categories: Vec<CleanupCategoryReport>,
-}
-
 // Структура процесса модуля Process Explorer
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ProcessItem {
@@ -289,8 +328,8 @@ pub struct ProcessItem {
     pub parent_pid: Option<u32>,
     pub name: String,
     pub exe_path: String,
-    pub cpu_usage: f32, // процент загрузки CPU (нормализован к числу логических ядер)
-    pub memory_mb: f64, // занятая память в МБ
+    pub cpu_usage: Option<f32>, // доля всей доступной мощности CPU между двумя замерами
+    pub memory_mb: f64,         // занятая память в МБ
     pub disk_read_bytes_sec: f64,
     pub disk_write_bytes_sec: f64,
     disk_status: process_io::Status,
@@ -298,10 +337,11 @@ pub struct ProcessItem {
     disk_error_code: Option<u32>,
     pub run_time_sec: u64,
     pub start_time: u64,
-    pub thread_count: u32,
-    pub handle_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creation_filetime: Option<String>,
+    pub thread_count: Option<u32>,
+    pub handle_count: Option<u32>,
     pub status: String,
-    pub icon_base64: Option<String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -313,14 +353,15 @@ pub struct ProcessDetails {
     pub exe_path: String,
     pub command_line: String,
     pub working_dir: String,
+    pub inspection_note: Option<String>,
     pub status: String,
     pub cpu_usage: f32,
     pub memory_mb: f64,
     pub virtual_memory_mb: f64,
     pub run_time_sec: u64,
     pub start_time: u64,
-    pub thread_count: u32,
-    pub handle_count: u32,
+    pub thread_count: Option<u32>,
+    pub handle_count: Option<u32>,
     pub child_count: usize,
     pub total_descendants: usize,
 }
@@ -352,8 +393,20 @@ pub enum HwmonStatus {
     Offline,
 }
 
+impl HwmonStatus {
+    fn log_name(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Restarting => "restarting",
+            Self::DriverBlocked => "driver_blocked",
+            Self::Offline => "offline",
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct HwmonStatusResponse {
+    pub generation: u64,
     pub status: HwmonStatus,
     pub restart_count: u32,
     pub last_error: Option<String>,
@@ -365,12 +418,20 @@ const HWMON_STARTUP_GRACE: Duration = Duration::from_secs(12);
 const HWMON_STALE_THRESHOLD: Duration = Duration::from_secs(5);
 const HWMON_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
 const HWMON_MAX_AUTO_RESTARTS: u32 = 5;
+const HWMON_STABLE_RUN: Duration = Duration::from_secs(30);
+static HWMON_LIFECYCLE: Mutex<()> = Mutex::new(());
 
 pub struct HwmonWatchdogState {
     pub status: HwmonStatus,
     pub restart_count: u32,
     pub last_error: Option<String>,
-    pub last_stderr_line: Option<String>,
+    spawn_failure: Option<hwmon_diagnostics::Failure>,
+    last_failure: Option<hwmon_diagnostics::Failure>,
+    malformed_sample: bool,
+    stream_closed: bool,
+    last_sequence: u64,
+    last_timestamp_ms: u64,
+    ready_since: Option<Instant>,
     generation: u64,
     pub manual_restart_in_progress: bool,
     pub shutdown_requested: bool,
@@ -378,7 +439,6 @@ pub struct HwmonWatchdogState {
     pub auto_restarts_exhausted: bool,
     pub last_spawn_at: Option<Instant>,
     pub last_sample_at: Option<Instant>,
-    pub last_sample_timestamp_ms: Option<u64>,
 }
 
 impl Default for HwmonWatchdogState {
@@ -387,7 +447,13 @@ impl Default for HwmonWatchdogState {
             status: HwmonStatus::Offline,
             restart_count: 0,
             last_error: None,
-            last_stderr_line: None,
+            spawn_failure: None,
+            last_failure: None,
+            malformed_sample: false,
+            stream_closed: false,
+            last_sequence: 0,
+            last_timestamp_ms: 0,
+            ready_since: None,
             generation: 0,
             manual_restart_in_progress: false,
             shutdown_requested: false,
@@ -395,7 +461,6 @@ impl Default for HwmonWatchdogState {
             auto_restarts_exhausted: false,
             last_spawn_at: None,
             last_sample_at: None,
-            last_sample_timestamp_ms: None,
         }
     }
 }
@@ -424,6 +489,18 @@ pub struct StorageScanCoordinator {
     indexes: Mutex<VecDeque<(u64, Arc<storage_index::StorageIndex>)>>,
 }
 
+fn same_storage_target(a: &Path, b: &Path) -> bool {
+    let mut left = a.components();
+    let mut right = b.components();
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return true,
+            (Some(x), Some(y)) if x.as_os_str().eq_ignore_ascii_case(y.as_os_str()) => (),
+            _ => return false,
+        }
+    }
+}
+
 impl StorageScanCoordinator {
     pub fn new() -> Self {
         Self {
@@ -436,18 +513,29 @@ impl StorageScanCoordinator {
     /// Регистрирует новую операцию сканирования с уникальным scan_id и изолированным токеном отмены.
     /// Если предыдущее сканирование ещё не завершилось, помечает его токен как отменённый —
     /// новое сканирование никогда не может случайно сбросить флаг отмены старого.
+    #[cfg(test)]
     pub fn begin_scan(self: &Arc<Self>, target_path: String) -> ScanOperationGuard {
+        self.begin_scan_with_token(target_path, Arc::new(AtomicBool::new(false)))
+    }
+
+    fn begin_scan_with_token(
+        self: &Arc<Self>,
+        target_path: String,
+        cancel_token: Arc<AtomicBool>,
+    ) -> ScanOperationGuard {
         let scan_id = self.next_scan_id.fetch_add(1, Ordering::SeqCst);
-        let cancel_token = Arc::new(AtomicBool::new(false));
         if let Ok(mut guard) = self.active.lock() {
             if let Some(prev) = guard.take() {
                 prev.cancel_token.store(true, Ordering::SeqCst);
             }
             *guard = Some(ActiveStorageScan {
                 scan_id,
-                target_path,
+                target_path: target_path.clone(),
                 cancel_token: Arc::clone(&cancel_token),
             });
+        }
+        if let Ok(mut indexes) = self.indexes.lock() {
+            indexes.retain(|(_, index)| !same_storage_target(&index.path, Path::new(&target_path)));
         }
         ScanOperationGuard {
             coordinator: Arc::clone(self),
@@ -494,7 +582,7 @@ impl StorageScanCoordinator {
             .indexes
             .lock()
             .map_err(|_| "Индекс сканирования недоступен")?;
-        indexes.retain(|(_, old)| old.path != index.path);
+        indexes.retain(|(_, old)| !same_storage_target(&old.path, &index.path));
         indexes.push_back((id, Arc::new(index)));
         while indexes.len() > 2 {
             indexes.pop_front();
@@ -514,6 +602,12 @@ impl StorageScanCoordinator {
             .ok_or_else(|| "Снимок устарел. Просканируйте том повторно.".into())
     }
 
+    fn index_is_current(&self, id: u64) -> bool {
+        self.indexes
+            .lock()
+            .is_ok_and(|indexes| indexes.iter().any(|(scan_id, _)| *scan_id == id))
+    }
+
     pub fn active_scan_snapshot(&self) -> Option<(u64, String)> {
         self.active
             .lock()
@@ -528,8 +622,8 @@ pub struct AppState {
     pub networks: Arc<Mutex<Networks>>,
     pub networks_last_refresh: Arc<Mutex<Option<Instant>>>,
     pub disk_space: Arc<Mutex<(u64, u64)>>,
-    ping_cache: Arc<Mutex<ExternalPingCache>>,
     process_io_sample: Arc<Mutex<process_io::History>>,
+    process_intelligence: Arc<process_intelligence::ProcessIntelligence>,
     pub pid_cache: Arc<Mutex<HashMap<u32, (String, String)>>>,
     pub hw_telemetry: Arc<Mutex<Option<HardwareTelemetry>>>,
     pub hw_sidecar_child: Arc<Mutex<Option<Child>>>,
@@ -537,7 +631,7 @@ pub struct AppState {
     pub storage_scanner: Arc<StorageScanCoordinator>,
     pub power_timer: Arc<power_manager::PowerTimerManager>,
     pub net_optimizer: Arc<net_optimizer::NetworkOptimizerManager>,
-    pub icon_cache: Arc<Mutex<HashMap<String, String>>>,
+    icon_cache: Arc<Mutex<ProcessIconCache>>,
     pub drop_hub: Arc<drop_server::DropHub>,
     pub tray_ping_item: Mutex<Option<tauri::menu::MenuItem<tauri::Wry>>>,
     pub history_buffer: Arc<RwLock<VecDeque<telemetry::TelemetrySnapshot>>>,
@@ -570,50 +664,76 @@ fn find_hwmon_sidecar_exe() -> Option<PathBuf> {
     // The installed application may be elevated. Only its own bundled
     // helper is eligible in production, regardless of the working directory.
     let exe = std::env::current_exe().ok()?;
-    let installed = exe.parent()?.join("aurora-hwmon.exe");
-    if !cfg!(debug_assertions) || installed.is_file() {
-        return normalize_sidecar_path(&installed);
+    let mut resources = exe.parent()?;
+    if cfg!(debug_assertions) && resources.file_name().is_some_and(|name| name == "deps") {
+        resources = resources.parent()?;
     }
-    // Cargo tests and Tauri dev can start with different current directories.
-    // Use the staged, project-owned resource for both.
-    normalize_sidecar_path(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("nexus-hwmon.exe"))
-}
-
-fn is_driver_blocked_indicator(exit_code: Option<i32>, stderr_line: Option<&str>) -> bool {
-    if exit_code.is_some_and(|code| matches!(code as u32, 1275 | 577 | 0xC0000428)) {
-        return true;
-    }
-    stderr_line.is_some_and(|line| {
-        let lower = line.to_ascii_lowercase();
-        let driver = ["driver", "winring0", "inpout", "ring0"]
-            .iter()
-            .any(|part| lower.contains(part));
-        driver
-            && [
-                "blocked",
-                "invalid image hash",
-                "cannot verify the digital signature",
-                "0x4fb",
-                "1275",
-            ]
-            .iter()
-            .any(|part| lower.contains(part))
-    })
+    normalize_sidecar_path(&resources.join("hwmon").join("aurora-hwmon.exe"))
 }
 
 fn terminate_sidecar_child(child_holder: &Mutex<Option<Child>>) {
+    let Ok(_lifecycle) = HWMON_LIFECYCLE.lock() else {
+        return;
+    };
     let taken = child_holder.lock().ok().and_then(|mut guard| guard.take());
-    stop_sidecar_process(taken);
+    if let Some(mut child) = taken {
+        let result = stop_sidecar_process(&mut child);
+        let code = match &result {
+            Ok(status) => status.code().map(|code| code as u32),
+            Err(error) => error.raw_os_error().map(|code| code as u32),
+        };
+        let stage = if result.is_ok() {
+            "shutdown"
+        } else {
+            "shutdown_unverified"
+        };
+        hwmon_diagnostics::record(stage, "offline", 0, 0, code);
+        if result.is_err()
+            && let Ok(mut holder) = child_holder.lock()
+        {
+            *holder = Some(child);
+        }
+    }
 }
 
-fn stop_sidecar_process(taken: Option<Child>) {
-    if let Some(mut child) = taken {
-        drop(child.stdin.take());
-        if matches!(child.try_wait(), Ok(None) | Err(_)) {
-            let _ = child.kill();
+fn stop_sidecar_process(child: &mut Child) -> std::io::Result<std::process::ExitStatus> {
+    drop(child.stdin.take());
+    hwmon_protocol::stop_process(child, std::thread::sleep)
+}
+
+fn stop_hwmon_child(
+    holder: &Mutex<Option<Child>>,
+    child: Option<Child>,
+    watchdog: &Mutex<HwmonWatchdogState>,
+    generation: u64,
+) -> Result<(), String> {
+    let Some(mut child) = child else {
+        return Ok(());
+    };
+    if let Err(error) = stop_sidecar_process(&mut child) {
+        if let Ok(mut holder) = holder.lock() {
+            *holder = Some(child);
         }
-        let _ = child.wait();
+        let mut failure = hwmon_diagnostics::Failure::from_code(
+            "shutdown_unverified",
+            error.raw_os_error(),
+            false,
+        );
+        failure.reason = "Завершение прежнего процесса Sidecar не подтверждено";
+        failure.permanent = true;
+        hwmon_diagnostics::record(failure.stage, "offline", generation, 0, failure.code);
+        if let Ok(mut wd) = watchdog.lock()
+            && wd.generation == generation
+        {
+            wd.last_failure = Some(failure);
+            wd.spawn_failure = Some(failure);
+            wd.last_error = Some(failure.message());
+            wd.status = HwmonStatus::Offline;
+            wd.auto_restarts_exhausted = true;
+        }
+        return Err(failure.message());
     }
+    Ok(())
 }
 
 fn check_sidecar_child_live(
@@ -632,7 +752,8 @@ fn check_sidecar_child_live(
                 (false, Some(status.code()))
             }
             Ok(None) => (true, None),
-            Err(_) => (true, None),
+            // Retain the handle when process state cannot be verified.
+            Err(_) => (false, None),
         },
         None => (false, None),
     }
@@ -647,7 +768,9 @@ fn compute_hwmon_staleness(
         .last_sample_at
         .map(|at| now.saturating_duration_since(at).as_millis() as u64);
     let stale = match sample_age_ms {
-        Some(age) => !has_live_child || age >= HWMON_STALE_THRESHOLD.as_millis() as u64,
+        Some(age) => {
+            wd.stream_closed || !has_live_child || age >= HWMON_STALE_THRESHOLD.as_millis() as u64
+        }
         None => false,
     };
     (stale, sample_age_ms)
@@ -680,83 +803,125 @@ fn evaluate_hwmon_watchdog_step(
         return HwmonWatchdogAction::Idle;
     }
 
-    let failure: Option<(bool, Option<i32>, String)> = if child_alive {
-        if let Some(last_sample) = wd.last_sample_at {
-            if now.saturating_duration_since(last_sample) >= HWMON_HEARTBEAT_TIMEOUT {
-                Some((
-                    true,
-                    None,
-                    "Отсутствует свежая телеметрия от сайдкара (таймаут heartbeat > 10 сек)"
-                        .to_string(),
-                ))
-            } else {
-                None
-            }
-        } else if let Some(spawned_at) = wd.last_spawn_at {
-            if now.saturating_duration_since(spawned_at) >= HWMON_STARTUP_GRACE {
-                Some((
-                    true,
-                    None,
-                    "Сайдкар не прислал стартовый снимок телеметрии в течение 12 сек".to_string(),
-                ))
-            } else {
-                None
-            }
+    let failure = if child_alive {
+        if wd.stream_closed {
+            Some((
+                true,
+                hwmon_diagnostics::Failure::new(
+                    "telemetry_pipe",
+                    "Поток телеметрии Sidecar завершён или повреждён",
+                ),
+            ))
+        } else if wd
+            .last_sample_at
+            .is_some_and(|at| now.saturating_duration_since(at) >= HWMON_HEARTBEAT_TIMEOUT)
+        {
+            Some((
+                true,
+                hwmon_diagnostics::Failure::new(
+                    if wd.malformed_sample {
+                        "heartbeat_protocol"
+                    } else {
+                        "heartbeat_timeout"
+                    },
+                    if wd.malformed_sample {
+                        "Служба присылает некорректные снимки вместо свежей телеметрии"
+                    } else {
+                        "Служба датчиков перестала присылать телеметрию"
+                    },
+                ),
+            ))
+        } else if wd.last_sample_at.is_none()
+            && wd
+                .last_spawn_at
+                .is_some_and(|at| now.saturating_duration_since(at) >= HWMON_STARTUP_GRACE)
+        {
+            Some((
+                true,
+                hwmon_diagnostics::Failure::new(
+                    if wd.malformed_sample {
+                        "startup_protocol"
+                    } else {
+                        "startup_timeout"
+                    },
+                    if wd.malformed_sample {
+                        "Служба не прошла проверку формата первого снимка"
+                    } else {
+                        "Служба не прислала первый снимок телеметрии"
+                    },
+                ),
+            ))
         } else {
             None
         }
-    } else if let Some(code_opt) = exit_status {
-        let reason = wd
-            .last_stderr_line
-            .clone()
-            .unwrap_or_else(|| format!("Сайдкар неожиданно завершился (код {:?})", code_opt));
-        Some((false, code_opt, reason))
+    } else if let Some(code) = exit_status {
+        let ready = wd.last_sample_at.is_some();
+        let stage = if ready {
+            "heartbeat_exit"
+        } else {
+            "startup_exit"
+        };
+        Some((
+            false,
+            hwmon_diagnostics::Failure::from_code(stage, code, ready),
+        ))
     } else if wd.initial_spawn_attempted
-        && wd.status != HwmonStatus::DriverBlocked
         && !wd.auto_restarts_exhausted
-        && (wd.last_error.is_some()
-            || wd.last_spawn_at.is_none_or(|started| {
-                now.saturating_duration_since(started) >= HWMON_STARTUP_GRACE
-            }))
+        && (wd.spawn_failure.is_some()
+            || wd.last_error.is_some()
+            || wd
+                .last_spawn_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= HWMON_STARTUP_GRACE))
     {
-        let reason = wd.last_error.clone().unwrap_or_else(|| {
-            "Сервис аппаратных датчиков не запущен после первоначального сбоя".to_string()
-        });
-        Some((false, None, reason))
+        Some((
+            false,
+            wd.spawn_failure.unwrap_or_else(|| {
+                hwmon_diagnostics::Failure::new(
+                    "startup_missing",
+                    "Процесс службы датчиков не запущен",
+                )
+            }),
+        ))
     } else {
         None
     };
 
-    let Some((kill_hung_child, exit_code, reason)) = failure else {
+    let Some((kill_hung_child, failure)) = failure else {
         return HwmonWatchdogAction::Idle;
     };
+    wd.last_failure = Some(failure);
+    let reason = failure.message();
 
-    if wd.status == HwmonStatus::DriverBlocked
-        || is_driver_blocked_indicator(exit_code, wd.last_stderr_line.as_deref())
-    {
-        wd.status = HwmonStatus::DriverBlocked;
-        wd.last_error = Some(wd.last_stderr_line.clone().unwrap_or(reason));
+    if failure.permanent {
+        wd.auto_restarts_exhausted = true;
+        wd.status = if failure.driver_blocked {
+            HwmonStatus::DriverBlocked
+        } else {
+            HwmonStatus::Offline
+        };
+        wd.last_error = Some(reason);
         return HwmonWatchdogAction::StopWithFailure {
             kill_hung_child,
-            driver_blocked: true,
+            driver_blocked: failure.driver_blocked,
         };
     }
 
     if wd.restart_count < HWMON_MAX_AUTO_RESTARTS {
         const BACKOFF_SECS: [u64; 5] = [1, 3, 5, 10, 10];
-        let attempt_idx = wd.restart_count as usize;
+        let delay_secs = BACKOFF_SECS[wd.restart_count as usize];
         wd.restart_count += 1;
         wd.status = HwmonStatus::Restarting;
         wd.last_error = Some(reason);
         HwmonWatchdogAction::RestartAfterBackoff {
-            delay_secs: BACKOFF_SECS[attempt_idx.min(BACKOFF_SECS.len() - 1)],
+            delay_secs,
             kill_hung_child,
         }
     } else {
         wd.auto_restarts_exhausted = true;
         wd.status = HwmonStatus::Offline;
-        wd.last_error =
-            Some("Служба датчиков остановлена после 5 неудачных попыток перезапуска".to_string());
+        wd.last_error = Some(format!(
+            "Служба датчиков остановлена после 5 повторов. Последняя ошибка: {reason}"
+        ));
         HwmonWatchdogAction::StopWithFailure {
             kill_hung_child,
             driver_blocked: false,
@@ -770,6 +935,9 @@ fn spawn_hwmon_sidecar(
     watchdog_state: Arc<Mutex<HwmonWatchdogState>>,
     expected_generation: u64,
 ) -> Result<(), String> {
+    let _lifecycle = HWMON_LIFECYCLE
+        .lock()
+        .map_err(|_| "Недоступен запуск службы датчиков")?;
     let (generation, previous) = {
         let mut wd = watchdog_state
             .lock()
@@ -781,25 +949,43 @@ fn spawn_hwmon_sidecar(
             .lock()
             .map_err(|_| "Недоступен процесс службы датчиков")?
             .take();
-        wd.generation += 1;
+        advance_hwmon_generation(&mut wd);
         wd.initial_spawn_attempted = true;
-        wd.last_spawn_at = Some(Instant::now());
+        wd.status = HwmonStatus::Restarting;
+        wd.last_spawn_at = None;
         wd.last_sample_at = None;
-        wd.last_stderr_line = None;
-        wd.last_error = None;
+        wd.ready_since = None;
+        wd.spawn_failure = None;
+        wd.malformed_sample = false;
         (wd.generation, previous)
     };
-    stop_sidecar_process(previous);
+    stop_hwmon_child(&child_holder, previous, &watchdog_state, generation)?;
+
+    #[cfg(windows)]
+    if let Err(reason) = allow_hwmon_token(
+        windows_host::process_token_elevation()
+            .map_err(|_| "Не удалось проверить полномочия процесса AURORA."),
+    ) {
+        let mut failure = hwmon_diagnostics::Failure::new("trust", reason);
+        failure.permanent = true;
+        return Err(set_hwmon_launch_failure(
+            &watchdog_state,
+            generation,
+            failure,
+        ));
+    }
 
     let Some(exe_path) = find_hwmon_sidecar_exe() else {
-        if let Ok(mut wd) = watchdog_state.lock()
-            && accepts_hwmon_generation(&wd, generation)
-        {
-            wd.status = HwmonStatus::Offline;
-            wd.last_error =
-                Some("Сервис аппаратных датчиков отсутствует в каталоге приложения".to_string());
-        }
-        return Err("Сервис аппаратных датчиков отсутствует в каталоге приложения".to_string());
+        let mut failure = hwmon_diagnostics::Failure::new(
+            "locate",
+            "Комплект службы датчиков отсутствует. Пересоберите или восстановите каталог hwmon",
+        );
+        failure.permanent = true;
+        return Err(set_hwmon_launch_failure(
+            &watchdog_state,
+            generation,
+            failure,
+        ));
     };
 
     let mut cmd = Command::new(&exe_path);
@@ -810,69 +996,73 @@ fn spawn_hwmon_sidecar(
     }
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .env("DOTNET_DISABLE_GUI_ERRORS", "1");
 
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
     let mut child = cmd.spawn().map_err(|e| {
-        let msg = format!("Не удалось запустить сервис аппаратных датчиков: {e}");
-        if let Ok(mut wd) = watchdog_state.lock()
-            && accepts_hwmon_generation(&wd, generation)
-        {
-            wd.status = HwmonStatus::Offline;
-            wd.last_error = Some(msg.clone());
-        }
-        msg
+        set_hwmon_launch_failure(
+            &watchdog_state,
+            generation,
+            hwmon_diagnostics::Failure::from_code("spawn", e.raw_os_error(), false),
+        )
     })?;
 
     let Some(stdout) = child.stdout.take() else {
-        drop(child.stdin.take());
-        let _ = child.kill();
-        let _ = child.wait();
-        if let Ok(mut wd) = watchdog_state.lock()
-            && accepts_hwmon_generation(&wd, generation)
-        {
-            wd.status = HwmonStatus::Offline;
-            wd.last_error = Some("Не удалось подключиться к stdout сайдкара".to_string());
-        }
-        return Err("Не удалось подключиться к stdout сайдкара".to_string());
+        let _ = stop_hwmon_child(&child_holder, Some(child), &watchdog_state, generation);
+        return Err(set_hwmon_launch_failure(
+            &watchdog_state,
+            generation,
+            hwmon_diagnostics::Failure::new("pipe", "Не удалось подключиться к потоку телеметрии"),
+        ));
     };
     let stderr_opt = child.stderr.take();
 
     let mut candidate = Some(child);
-    if let Ok(wd) = watchdog_state.lock()
+    if let Ok(mut wd) = watchdog_state.lock()
         && accepts_hwmon_generation(&wd, generation)
         && let Ok(mut guard) = child_holder.lock()
     {
         *guard = candidate.take();
+        wd.last_spawn_at = Some(Instant::now());
+        hwmon_diagnostics::record(
+            "spawned",
+            wd.status.log_name(),
+            generation,
+            wd.restart_count,
+            None,
+        );
     }
     if candidate.is_some() {
-        stop_sidecar_process(candidate);
+        let _ = stop_hwmon_child(&child_holder, candidate, &watchdog_state, generation);
         return Err("Запуск службы датчиков отменён".into());
     }
 
     if let Some(stderr) = stderr_opt {
         let wd_stderr = Arc::clone(&watchdog_state);
         std::thread::spawn(move || {
-            let reader = BufReader::new(stderr);
-            for line_res in reader.lines() {
-                let Ok(line) = line_res else {
-                    break;
-                };
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
+            let mut reader = BufReader::new(stderr);
+            let mut frame = Vec::new();
+            while let Ok(true) = hwmon_protocol::read_frame(&mut reader, &mut frame, 4096) {
+                let Ok(line) = std::str::from_utf8(&frame) else {
                     continue;
-                }
-                if let Ok(mut wd) = wd_stderr.lock() {
+                };
+                let Some((stage, code)) = hwmon_diagnostics::managed_diagnostic(line.trim()) else {
+                    continue;
+                };
+                if let Ok(wd) = wd_stderr.lock() {
                     if !accepts_hwmon_generation(&wd, generation) {
                         break;
                     }
-                    wd.last_stderr_line = Some(trimmed.to_string());
-                    if is_driver_blocked_indicator(None, Some(trimmed)) {
-                        wd.status = HwmonStatus::DriverBlocked;
-                        wd.last_error = Some(trimmed.to_string());
-                    }
+                    hwmon_diagnostics::record(
+                        stage,
+                        wd.status.log_name(),
+                        generation,
+                        wd.restart_count,
+                        Some(code),
+                    );
                 }
             }
         });
@@ -880,40 +1070,146 @@ fn spawn_hwmon_sidecar(
 
     let wd_stdout = Arc::clone(&watchdog_state);
     std::thread::spawn(move || {
-        let reader = BufReader::new(stdout);
-        for line_res in reader.lines() {
-            let Ok(line) = line_res else {
-                break;
-            };
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
+        let mut reader = BufReader::new(stdout);
+        let mut frame = Vec::new();
+        while let Ok(true) =
+            hwmon_protocol::read_frame(&mut reader, &mut frame, hwmon_protocol::MAX_FRAME)
+        {
+            let parsed = std::str::from_utf8(&frame)
+                .ok()
+                .and_then(parse_hwmon_sample);
+            let Ok(mut wd) = wd_stdout.lock() else { return };
+            if !accepts_hwmon_generation(&wd, generation) {
+                return;
             }
-            if let Ok(mut parsed) = serde_json::from_str::<HardwareTelemetry>(trimmed) {
-                validate_cpu_package(&mut parsed.cpu);
-                parsed.telemetry_stale = false;
-                parsed.sample_age_ms = Some(0);
-                if let Ok(mut wd) = wd_stdout.lock() {
-                    if !accepts_hwmon_generation(&wd, generation) {
-                        break;
-                    }
-                    wd.last_sample_at = Some(Instant::now());
-                    wd.last_sample_timestamp_ms = Some(parsed.timestamp_ms);
-                    if wd.status != HwmonStatus::DriverBlocked {
-                        wd.status = HwmonStatus::Ready;
-                        wd.last_error = None;
-                        wd.restart_count = 0;
-                        wd.auto_restarts_exhausted = false;
-                    }
-                    if let Ok(mut cache) = telemetry_cache.lock() {
-                        *cache = Some(parsed);
+            let now_ms = aurora_core::contracts::now();
+            if let Some(mut sample) = parsed.filter(|p| valid_hwmon_observation(&wd, p, now_ms)) {
+                if let Ok(mut cache) = telemetry_cache.lock() {
+                    sample.generation = generation;
+                    wd.last_sequence = sample.sample_sequence;
+                    wd.last_timestamp_ms = sample.timestamp_ms;
+                    let observed_age = now_ms.saturating_sub(sample.timestamp_ms);
+                    *cache = Some(sample);
+                    if accept_hwmon_observed_sample(&mut wd, Instant::now(), observed_age) {
+                        hwmon_diagnostics::record(
+                            "ready",
+                            wd.status.log_name(),
+                            generation,
+                            wd.restart_count,
+                            None,
+                        );
                     }
                 }
+            } else if !wd.malformed_sample {
+                wd.malformed_sample = true;
+                hwmon_diagnostics::record(
+                    "malformed_sample",
+                    wd.status.log_name(),
+                    generation,
+                    wd.restart_count,
+                    None,
+                );
             }
+        }
+        if let Ok(mut wd) = wd_stdout.lock()
+            && accepts_hwmon_generation(&wd, generation)
+        {
+            wd.stream_closed = true;
         }
     });
 
     Ok(())
+}
+
+fn set_hwmon_launch_failure(
+    watchdog: &Mutex<HwmonWatchdogState>,
+    generation: u64,
+    failure: hwmon_diagnostics::Failure,
+) -> String {
+    let message = failure.message();
+    if let Ok(mut wd) = watchdog.lock()
+        && accepts_hwmon_generation(&wd, generation)
+    {
+        wd.spawn_failure = Some(failure);
+        wd.last_error = Some(message.clone());
+    }
+    message
+}
+
+fn parse_hwmon_sample(line: &str) -> Option<HardwareTelemetry> {
+    let mut sample = serde_json::from_str::<HardwareTelemetry>(line).ok()?;
+    if !sample.sidecar_online
+        || sample.timestamp_ms == 0
+        || sample.protocol_version != 1
+        || sample.sample_sequence == 0
+        || !hwmon_protocol::bounded_collections(&sample)
+    {
+        return None;
+    }
+    validate_cpu_package(&mut sample.cpu);
+    sample.telemetry_stale = false;
+    sample.sample_age_ms = Some(0);
+    Some(sample)
+}
+
+fn valid_hwmon_observation(
+    wd: &HwmonWatchdogState,
+    sample: &HardwareTelemetry,
+    now_ms: u64,
+) -> bool {
+    sample.sample_sequence > wd.last_sequence
+        && sample.timestamp_ms > wd.last_timestamp_ms
+        && sample.timestamp_ms <= now_ms.saturating_add(1_000)
+        && now_ms.saturating_sub(sample.timestamp_ms) < HWMON_STALE_THRESHOLD.as_millis() as u64
+}
+
+fn advance_hwmon_generation(wd: &mut HwmonWatchdogState) {
+    wd.generation += 1;
+    wd.last_sample_at = None;
+    wd.ready_since = None;
+    wd.last_sequence = 0;
+    wd.last_timestamp_ms = 0;
+    wd.stream_closed = false;
+}
+
+fn hwmon_current_generation(
+    wd: &HwmonWatchdogState,
+    cache: &Mutex<Option<HardwareTelemetry>>,
+) -> Option<HardwareTelemetry> {
+    if wd.shutdown_requested || wd.last_sample_at.is_none() {
+        return None;
+    }
+    cache
+        .lock()
+        .ok()?
+        .as_ref()
+        .filter(|sample| sample.generation == wd.generation)
+        .cloned()
+}
+
+fn accept_hwmon_observed_sample(
+    wd: &mut HwmonWatchdogState,
+    received: Instant,
+    age_ms: u64,
+) -> bool {
+    let first = accept_hwmon_sample(wd, received);
+    wd.last_sample_at = received
+        .checked_sub(Duration::from_millis(age_ms))
+        .or(Some(received));
+    first
+}
+
+fn accept_hwmon_sample(wd: &mut HwmonWatchdogState, now: Instant) -> bool {
+    let first = wd.ready_since.is_none();
+    let ready_since = *wd.ready_since.get_or_insert(now);
+    wd.last_sample_at = Some(now);
+    wd.status = HwmonStatus::Ready;
+    wd.malformed_sample = false;
+    wd.last_error = None;
+    if now.saturating_duration_since(ready_since) >= HWMON_STABLE_RUN {
+        wd.restart_count = 0;
+    }
+    first
 }
 
 fn accepts_hwmon_generation(wd: &HwmonWatchdogState, generation: u64) -> bool {
@@ -944,18 +1240,10 @@ fn hardware_package_provenance_and_watchdog_restart_are_independent() {
     assert!(accepts_hwmon_generation(&wd, 2));
     wd.shutdown_requested = true;
     assert!(!accepts_hwmon_generation(&wd, 2));
-    assert!(!is_driver_blocked_indicator(
-        None,
-        Some("driver telemetry initialized")
-    ));
-    assert!(is_driver_blocked_indicator(
-        None,
-        Some("WinRing0 driver blocked")
-    ));
-    assert!(is_driver_blocked_indicator(
-        Some(0xC0000428u32 as i32),
+    assert_eq!(
+        hwmon_diagnostics::managed_diagnostic("driver telemetry initialized"),
         None
-    ));
+    );
 }
 
 fn start_hwmon_watchdog(
@@ -971,9 +1259,12 @@ fn start_hwmon_watchdog(
 
                 let now = Instant::now();
 
-                let (action, generation, stopped_child) = {
+                let (action, generation) = {
+                    let Ok(_lifecycle) = HWMON_LIFECYCLE.lock() else {
+                        return;
+                    };
                     let Ok(mut wd) = watchdog_state.lock() else {
-                        continue;
+                        return;
                     };
                     let (child_alive, exit_status) = check_sidecar_child_live(&child_holder, true);
                     let action =
@@ -985,7 +1276,16 @@ fn start_hwmon_watchdog(
                         | HwmonWatchdogAction::StopWithFailure {
                             kill_hung_child, ..
                         } => {
-                            wd.generation += 1;
+                            if let Some(failure) = wd.last_failure {
+                                hwmon_diagnostics::record(
+                                    failure.stage,
+                                    wd.status.log_name(),
+                                    wd.generation,
+                                    wd.restart_count,
+                                    failure.code,
+                                );
+                            }
+                            advance_hwmon_generation(&mut wd);
                             if kill_hung_child {
                                 child_holder.lock().ok().and_then(|mut guard| guard.take())
                             } else {
@@ -994,9 +1294,17 @@ fn start_hwmon_watchdog(
                         }
                         _ => None,
                     };
-                    (action, wd.generation, stopped_child)
+                    let generation = wd.generation;
+                    drop(wd);
+                    let stopped =
+                        stop_hwmon_child(&child_holder, stopped_child, &watchdog_state, generation);
+                    let action = if stopped.is_err() {
+                        HwmonWatchdogAction::Idle
+                    } else {
+                        action
+                    };
+                    (action, generation)
                 };
-                stop_sidecar_process(stopped_child);
 
                 match action {
                     HwmonWatchdogAction::ExitThread => break,
@@ -1056,6 +1364,7 @@ fn get_hwmon_status(state: State<'_, AppState>) -> HwmonStatusResponse {
         let (has_live_child, _) = check_sidecar_child_live(&state.hw_sidecar_child, false);
         let (telemetry_stale, sample_age_ms) = compute_hwmon_staleness(&wd, has_live_child, now);
         HwmonStatusResponse {
+            generation: wd.generation,
             status: wd.status,
             restart_count: wd.restart_count,
             last_error: wd.last_error.clone(),
@@ -1064,6 +1373,7 @@ fn get_hwmon_status(state: State<'_, AppState>) -> HwmonStatusResponse {
         }
     } else {
         HwmonStatusResponse {
+            generation: 0,
             status: HwmonStatus::Offline,
             restart_count: 0,
             last_error: Some("Не удалось прочитать статус Watchdog".to_string()),
@@ -1071,6 +1381,23 @@ fn get_hwmon_status(state: State<'_, AppState>) -> HwmonStatusResponse {
             sample_age_ms: None,
         }
     }
+}
+
+fn begin_hwmon_manual_restart(wd: &mut HwmonWatchdogState) -> Option<u64> {
+    if wd.shutdown_requested || wd.manual_restart_in_progress {
+        return None;
+    }
+    advance_hwmon_generation(wd);
+    wd.manual_restart_in_progress = true;
+    wd.status = HwmonStatus::Restarting;
+    wd.restart_count = 0;
+    wd.auto_restarts_exhausted = false;
+    wd.last_error = None;
+    wd.spawn_failure = None;
+    wd.last_failure = None;
+    wd.last_sample_at = None;
+    wd.ready_since = None;
+    Some(wd.generation)
 }
 
 #[tauri::command]
@@ -1084,21 +1411,19 @@ async fn restart_hwmon(state: State<'_, AppState>) -> Result<(), String> {
             let mut wd = watchdog_state
                 .lock()
                 .map_err(|_| "Недоступно состояние службы датчиков")?;
-            if wd.shutdown_requested || wd.manual_restart_in_progress {
-                return Err("Перезапуск службы датчиков сейчас недоступен".into());
-            }
-            wd.generation += 1;
-            wd.manual_restart_in_progress = true;
-            wd.status = HwmonStatus::Restarting;
-            wd.restart_count = 0;
-            wd.auto_restarts_exhausted = false;
-            wd.last_error = None;
-            wd.last_stderr_line = None;
-            wd.last_sample_at = None;
+            let generation = begin_hwmon_manual_restart(&mut wd)
+                .ok_or("Перезапуск службы датчиков сейчас недоступен")?;
+            hwmon_diagnostics::record(
+                "manual_restart",
+                wd.status.log_name(),
+                generation,
+                wd.restart_count,
+                None,
+            );
             if let Ok(mut cache) = telemetry_cache.lock() {
                 *cache = None;
             }
-            wd.generation
+            generation
         };
 
         let res = spawn_hwmon_sidecar(
@@ -1156,8 +1481,8 @@ fn build_storage_temp_items(lhm_items: &[StorageTempItem]) -> Vec<StorageTempIte
             } else {
                 format!("{disk_name} ({mount})")
             },
-            temp_c: None,
             used_percent: used_pct,
+            ..Default::default()
         });
     }
     let overall_used_pct = if total_vol_bytes > 0.0 {
@@ -1178,6 +1503,11 @@ fn build_storage_temp_items(lhm_items: &[StorageTempItem]) -> Vec<StorageTempIte
                 name: format!("{} ({})", s.model, s.kind),
                 temp_c: s.temp_c.map(|t| t as f32),
                 used_percent: if single_drive { overall_used_pct } else { None },
+                device_id: s.device_id,
+                temperature_kind: Some(storage_temperature_kind(s).to_owned()),
+                temperature_source: s.temp_c.map(|_| "Windows SMART".to_owned()),
+                temperature_channels: s.temperature_channels.clone(),
+                ..Default::default()
             })
             .collect();
         if !single_drive {
@@ -1195,6 +1525,14 @@ fn build_storage_temp_items(lhm_items: &[StorageTempItem]) -> Vec<StorageTempIte
     result
 }
 
+fn storage_temperature_kind(disk: &storage_smart::SmartDiskMetrics) -> &'static str {
+    if disk.kind.starts_with("NVMe") {
+        "nvme_composite"
+    } else {
+        "smart_current"
+    }
+}
+
 pub(crate) fn merge_lhm_storage_items(
     lhm_items: &[StorageTempItem],
     smart_disks: &[storage_smart::SmartDiskMetrics],
@@ -1203,32 +1541,51 @@ pub(crate) fn merge_lhm_storage_items(
     lhm_items
         .iter()
         .map(|item| {
-            let mut cloned = item.clone();
-            if cloned.temp_c.is_none() {
-                let item_low = cloned.name.to_ascii_lowercase();
-                if let Some(matched) = smart_disks
-                    .iter()
-                    .find(|s| {
-                        let m = s.model.to_ascii_lowercase();
-                        !m.is_empty() && (item_low.contains(&m) || m.contains(&item_low))
-                    })
-                    .or_else(|| {
-                        if smart_disks.len() == 1 {
-                            smart_disks.first()
-                        } else {
-                            None
-                        }
-                    })
+            let mut merged = item.clone();
+            // Old sidecars did not label the source channel.
+            if !matches!(
+                item.temperature_kind.as_deref(),
+                Some("nvme_composite" | "smart_current")
+            ) {
+                merged.temp_c = None;
+                merged.temperature_source = None;
+            }
+            let model = item.name.split_whitespace().collect::<Vec<_>>().join(" ");
+            let mut matches = smart_disks.iter().filter(|disk| {
+                !model.is_empty()
+                    && model.eq_ignore_ascii_case(
+                        &disk.model.split_whitespace().collect::<Vec<_>>().join(" "),
+                    )
+                    && item.device_id.is_none_or(|id| disk.device_id == Some(id))
+            });
+            if let (Some(disk), None) = (matches.next(), matches.next()) {
+                if merged.temp_c.is_none()
+                    && let Some(temp) = disk.temp_c
                 {
-                    cloned.temp_c = matched.temp_c.map(|t| t as f32);
+                    merged.temp_c = Some(temp as f32);
+                    merged.temperature_kind = Some(storage_temperature_kind(disk).into());
+                    merged.temperature_source = Some("Windows SMART".into());
+                }
+                for channel in &disk.temperature_channels {
+                    if !merged
+                        .temperature_channels
+                        .iter()
+                        .any(|old| old.index == channel.index && old.kind == channel.kind)
+                    {
+                        merged.temperature_channels.push(channel.clone());
+                    }
                 }
             }
-            if cloned.used_percent.is_none() && smart_disks.len() <= 1 {
-                cloned.used_percent = overall_used_pct;
+            if merged.used_percent.is_none() && smart_disks.len() <= 1 && lhm_items.len() == 1 {
+                merged.used_percent = overall_used_pct;
             }
-            cloned
+            merged
         })
         .collect()
+}
+
+fn cpu_load_reading(cpu_count: usize, usage: f32) -> Option<f32> {
+    (cpu_count > 0 && (0.0..=100.0).contains(&usage)).then_some(usage)
 }
 
 #[tauri::command]
@@ -1256,41 +1613,43 @@ async fn get_hardware_telemetry(state: State<'_, AppState>) -> Result<HardwareTe
                 .map(|c| c.brand().trim().to_string())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "Процессор x64".to_string());
-            let avg_freq = if !cpus.is_empty() {
-                let sum: u64 = cpus.iter().map(|c| c.frequency()).sum();
-                Some((sum as f32) / (cpus.len() as f32))
-            } else {
-                None
-            };
+            let (sum, count) = cpus
+                .iter()
+                .map(|cpu| cpu.frequency())
+                .filter(|&mhz| mhz > 0)
+                .fold((0_u64, 0_u64), |(sum, count), mhz| (sum + mhz, count + 1));
+            let avg_freq = (count > 0).then(|| sum as f32 / count as f32);
+            let cpu_usage = sys.global_cpu_usage();
             let loads: Vec<f32> = cpus.iter().map(|c| c.cpu_usage()).collect();
             let phys = sys.physical_core_count().unwrap_or(cpus.len()) as u32;
             (
                 name,
                 avg_freq,
-                sys.global_cpu_usage(),
+                cpu_load_reading(cpus.len(), cpu_usage),
                 phys,
                 cpus.len() as u32,
                 loads,
             )
         } else {
-            ("Процессор x64".to_string(), None, 0.0, 0, 0, Vec::new())
+            ("Процессор x64".to_string(), None, None, 0, 0, Vec::new())
         };
 
         let hvci_enabled = gpu_fallback::is_hvci_enabled();
-        let (has_live_child, watchdog_stale, watchdog_age_ms, existing_telemetry) =
+        let (generation, has_live_child, watchdog_stale, watchdog_age_ms, existing_telemetry) =
             hwmon_watchdog_arc
                 .lock()
                 .map(|wd| {
                     let (live, _) = check_sidecar_child_live(&hw_sidecar_child_arc, false);
                     let (stale, age) = compute_hwmon_staleness(&wd, live, Instant::now());
                     (
+                        wd.generation,
                         live,
                         stale,
                         age,
-                        hw_telemetry_arc.lock().ok().and_then(|guard| guard.clone()),
+                        hwmon_current_generation(&wd, &hw_telemetry_arc),
                     )
                 })
-                .unwrap_or((false, true, None, None));
+                .unwrap_or((0, false, true, None, None));
 
         if let Some(mut data) = existing_telemetry {
             let needs_gpu_pdh =
@@ -1303,10 +1662,7 @@ async fn get_hardware_telemetry(state: State<'_, AppState>) -> Result<HardwareTe
 
             data.telemetry_stale = watchdog_stale;
             data.sample_age_ms = watchdog_age_ms;
-            let heartbeat_expired = watchdog_age_ms
-                .map(|ms| ms >= HWMON_HEARTBEAT_TIMEOUT.as_millis() as u64)
-                .unwrap_or(false);
-            data.sidecar_online = has_live_child && !heartbeat_expired;
+            data.sidecar_online = has_live_child && !watchdog_stale;
 
             if data.cpu.name.is_empty() || data.cpu.name == "Процессор" {
                 data.cpu.name = fallback_cpu_name;
@@ -1324,16 +1680,25 @@ async fn get_hardware_telemetry(state: State<'_, AppState>) -> Result<HardwareTe
             gpu_fallback::enrich_gpus(&mut data.gpus, pdh_gpu_load);
             data.storage_temps = build_storage_temp_items(&data.storage_temps);
 
-            if data.sidecar_online && !data.telemetry_stale {
-                settings::consider_hardware(
-                    data.cpu.package_temp_c,
-                    data.gpus
-                        .iter()
-                        .filter_map(|gpu| gpu.core_temp_c)
-                        .reduce(f32::max),
-                );
+            if let Ok(wd) = hwmon_watchdog_arc.lock()
+                && accepts_hwmon_generation(&wd, generation)
+            {
+                data.telemetry_stale |= wd.stream_closed
+                    || aurora_core::contracts::now().saturating_sub(data.timestamp_ms)
+                        >= HWMON_STALE_THRESHOLD.as_millis() as u64;
+                data.sidecar_online &= !data.telemetry_stale;
+                if data.sidecar_online {
+                    settings::consider_hardware(
+                        data.cpu.package_temp_c,
+                        data.gpus
+                            .iter()
+                            .filter_map(|gpu| gpu.core_temp_c)
+                            .reduce(f32::max),
+                    );
+                }
+                return Ok(data);
             }
-            return Ok(data);
+            return Err("Поколение службы датчиков сменилось во время опроса".into());
         }
 
         // Если sidecar еще инициализируется, возвращаем доступные метрики ОС + DXGI + PDH + NVMe IOCTL
@@ -1348,15 +1713,22 @@ async fn get_hardware_telemetry(state: State<'_, AppState>) -> Result<HardwareTe
         let storage_temps = build_storage_temp_items(&[]);
 
         Ok(HardwareTelemetry {
+            sidecar_version: None,
+            libre_version: None,
             is_admin: check_is_elevated_admin(),
             sidecar_online: false,
             timestamp_ms: 0,
+            generation,
+            protocol_version: 0,
+            sample_sequence: 0,
+            partial: false,
             telemetry_stale: watchdog_stale,
             sample_age_ms: watchdog_age_ms,
             cpu: CpuTelemetry {
                 name: fallback_cpu_name,
                 package_temp_c: None,
                 package_temp_sensor: None,
+                package_temp_unavailable: None,
                 max_core_temp_c: None,
                 avg_clock_mhz: pdh_cpu_clock,
                 power_watts: None,
@@ -1415,34 +1787,35 @@ fn expand_environment_path(input: &str) -> String {
 
 fn cut_executable_path(input: &str) -> String {
     let lower = input.to_ascii_lowercase();
-    for ext in [".exe", ".lnk", ".bat", ".cmd", ".com", ".msc"] {
-        let mut from = 0usize;
-        while let Some(rel) = lower[from..].find(ext) {
-            let end = from + rel + ext.len();
-            let next = input[end..].chars().next();
-            if next.is_none() || matches!(next, Some(' ' | '\t' | '"' | '/' | ',')) {
-                return input[..end].trim().trim_matches('"').to_string();
-            }
-            from = end;
-        }
-    }
-    input.trim().trim_matches('"').to_string()
+    let end = [".exe", ".lnk", ".bat", ".cmd", ".com", ".msc"]
+        .into_iter()
+        .flat_map(|extension| {
+            lower
+                .match_indices(extension)
+                .map(move |(start, _)| start + extension.len())
+        })
+        .filter(|&end| {
+            input[end..]
+                .chars()
+                .next()
+                .is_none_or(|next| matches!(next, ' ' | '\t' | '"' | ','))
+        })
+        .min()
+        .unwrap_or(input.len());
+    input[..end].trim().trim_matches('"').to_string()
 }
 
 /// Раскрывает переменные, снимает кавычки и отрезает аргументы после исполняемого файла.
 fn sanitize_launch_path(raw: &str) -> String {
     let expanded = expand_environment_path(raw.trim());
     let trimmed = expanded.trim();
-    let unquoted = if let Some(stripped) = trimmed.strip_prefix('"') {
-        if let Some(end) = stripped.find('"') {
-            stripped[..end].trim().to_string()
-        } else {
-            stripped.trim_matches('"').trim().to_string()
-        }
-    } else {
-        trimmed.trim_matches('"').trim().to_string()
-    };
-    cut_executable_path(&unquoted)
+    if let Some((path, _)) = trimmed
+        .strip_prefix('"')
+        .and_then(|rest| rest.split_once('"'))
+    {
+        return path.trim().to_owned();
+    }
+    cut_executable_path(trimmed)
 }
 
 // Раскрытие переменных окружения Windows вида %VAR%
@@ -1480,32 +1853,9 @@ fn expand_env_vars(input: &str) -> String {
     result
 }
 
-fn exe_span(expanded: &str) -> Option<String> {
-    let lower = expanded.to_lowercase();
-    let mut from = 0usize;
-    while let Some(rel) = lower[from..].find(".exe") {
-        let start = from + rel;
-        let end = start + 4;
-        let next = lower[end..].chars().next();
-        if next.is_none() || !next.is_some_and(|ch| ch.is_ascii_alphanumeric()) {
-            let mut head = expanded[..end].trim().to_string();
-            if let Some(quote) = head.rfind('"') {
-                head = head[quote + 1..].trim().to_string();
-            }
-            head = head.trim_matches('"').trim().to_string();
-            if !head.is_empty() {
-                return Some(head);
-            }
-        }
-        from = end;
-    }
-    None
-}
-
 // Извлечение чистого пути к исполняемому файлу из строки команды реестра
 fn extract_clean_path(raw_command: &str) -> String {
-    let expanded = expand_environment_path(raw_command.trim());
-    let candidate = exe_span(&expanded).unwrap_or_else(|| sanitize_launch_path(&expanded));
+    let candidate = sanitize_launch_path(raw_command);
     if candidate.is_empty() {
         return String::new();
     }
@@ -1541,36 +1891,55 @@ fn startup_approved_disabled(root: winreg::HKEY, subkey: &str, name: &str) -> bo
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(windows)]
 fn restore_startup_approved_if_disabled(
     root: winreg::HKEY,
     subkey: &str,
     name: &str,
-) -> Result<bool, String> {
-    if !startup_approved_disabled(root, subkey, name) {
-        return Ok(false);
+    transaction: Option<&winreg::transaction::Transaction>,
+) -> Result<(), String> {
+    use std::io::ErrorKind;
+    let hive = RegKey::predef(root);
+    let open = |access| match transaction {
+        Some(transaction) => hive.open_subkey_transacted_with_flags(subkey, transaction, access),
+        None => hive.open_subkey_with_flags(subkey, access),
+    };
+    let approval = |key: &RegKey| match key.get_raw_value(name) {
+        Ok(raw) if raw.vtype != RegType::REG_BINARY || raw.bytes.is_empty() => {
+            Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                "Недостоверный формат StartupApproved",
+            ))
+        }
+        Ok(raw) => Ok(Some(raw)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    };
+    let describe =
+        |err: std::io::Error| format!("Не удалось проверить или обновить StartupApproved: {err}");
+    let read = KEY_READ | KEY_WOW64_64KEY;
+    let key = match open(read) {
+        Ok(key) => key,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(describe(err)),
+    };
+    if approval(&key)
+        .map_err(describe)?
+        .is_none_or(|raw| raw.bytes[0] % 2 == 0)
+    {
+        return Ok(());
     }
-    let key = RegKey::predef(root)
-        .open_subkey_with_flags(subkey, KEY_READ | KEY_SET_VALUE | KEY_WOW64_64KEY)
-        .map_err(|e| {
-            format!(
-                "Не удалось открыть StartupApproved для включения записи (для HKLM требуются права Администратора): {e}"
-            )
-        })?;
-    let mut raw = key.get_raw_value(name).unwrap_or(winreg::RegValue {
-        bytes: vec![0u8; 12],
-        vtype: RegType::REG_BINARY,
-    });
-    if raw.bytes.len() < 12 {
-        raw.bytes.resize(12, 0);
+    drop(key);
+    let key = open(read | KEY_SET_VALUE).map_err(describe)?;
+    if let Some(mut raw) = approval(&key).map_err(describe)?
+        && raw.bytes[0] % 2 == 1
+    {
+        raw.bytes.resize(raw.bytes.len().max(12), 0);
+        raw.bytes[0] = 0x02;
+        raw.bytes[4..].fill(0);
+        key.set_raw_value(name, &raw).map_err(describe)?;
     }
-    raw.bytes[0] = 0x02;
-    for byte in raw.bytes.iter_mut().skip(4) {
-        *byte = 0;
-    }
-    key.set_raw_value(name, &raw)
-        .map_err(|e| format!("Не удалось выставить флаг 0x02 в StartupApproved: {e}"))?;
-    Ok(true)
+    Ok(())
 }
 
 fn read_registry_run_items(
@@ -1599,7 +1968,7 @@ fn read_registry_run_items(
             continue;
         };
 
-        let id = format!("reg|{}|{}", source_tag, name);
+        let id = format!("reg|{}|{}", source_tag, name.to_lowercase());
         if !seen_ids.insert(id.clone()) {
             continue;
         }
@@ -1657,34 +2026,16 @@ fn is_reparse_meta(meta: &std::fs::Metadata) -> bool {
 }
 
 fn allowed_startup_folders() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        if !appdata.trim().is_empty() {
-            dirs.push(
-                Path::new(&appdata)
-                    .join("Microsoft")
-                    .join("Windows")
-                    .join("Start Menu")
-                    .join("Programs")
-                    .join("Startup"),
-            );
-        }
-    }
-    if let Ok(program_data) =
-        std::env::var("PROGRAMDATA").or_else(|_| std::env::var("ALLUSERSPROFILE"))
+    #[cfg(windows)]
     {
-        if !program_data.trim().is_empty() {
-            dirs.push(
-                Path::new(&program_data)
-                    .join("Microsoft")
-                    .join("Windows")
-                    .join("Start Menu")
-                    .join("Programs")
-                    .join("Startup"),
-            );
-        }
+        use windows::Win32::UI::Shell::{FOLDERID_CommonStartup, FOLDERID_Startup};
+        [FOLDERID_Startup, FOLDERID_CommonStartup]
+            .iter()
+            .filter_map(windows_host::known_folder)
+            .collect()
     }
-    dirs
+    #[cfg(not(windows))]
+    Vec::new()
 }
 
 fn validate_startup_folder_item_paths(
@@ -1859,7 +2210,7 @@ fn scan_startup_folder(
             .unwrap_or_else(|| file_name.clone());
 
         let actual_path_str = path.to_string_lossy().to_string();
-        let resolved_target = if actual_path_str.to_ascii_lowercase().contains(".lnk") {
+        let resolved_target = if startup::is_shortcut(&path) {
             shortcut_target(Path::new(&actual_path_str))
         } else {
             None
@@ -1867,7 +2218,7 @@ fn scan_startup_folder(
         let clean_path = resolved_target
             .clone()
             .unwrap_or_else(|| actual_path_str.clone());
-        let file_exists = if actual_path_str.to_ascii_lowercase().contains(".lnk") {
+        let file_exists = if startup::is_shortcut(&path) {
             resolved_target
                 .as_ref()
                 .is_some_and(|target| Path::new(target).exists())
@@ -1898,122 +2249,154 @@ fn scan_startup_folder(
     }
 }
 
+#[derive(Default)]
+struct StartupSnapshot {
+    items: HashMap<String, StartupItem>,
+    observed_at: Option<u64>,
+}
+
+static STARTUP_SNAPSHOT: std::sync::LazyLock<Mutex<StartupSnapshot>> =
+    std::sync::LazyLock::new(|| Mutex::new(StartupSnapshot::default()));
+
 #[tauri::command]
 async fn get_startup_items() -> Result<Vec<StartupItem>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut items = Vec::new();
-        let mut seen_ids = HashSet::new();
+    tauri::async_runtime::spawn_blocking(|| {
+        let mut snapshot = STARTUP_SNAPSHOT
+            .lock()
+            .map_err(|_| "Список автозагрузки недоступен")?;
+        let items = collect_startup_items();
+        snapshot.items = items
+            .iter()
+            .map(|item| (item.id.clone(), item.clone()))
+            .collect();
+        snapshot.observed_at = Some(aurora_core::contracts::now());
+        Ok(items)
+    })
+    .await
+    .map_err(|e| format!("Ошибка потока чтения автозагрузки: {e}"))?
+}
 
-        #[cfg(target_os = "windows")]
-        {
+fn verified_startup_item(
+    snapshot: &HashMap<String, StartupItem>,
+    current: &[StartupItem],
+    id: &str,
+) -> Result<StartupItem, String> {
+    let old = snapshot
+        .get(id)
+        .ok_or("Запись отсутствует в показанном списке автозагрузки")?;
+    let fresh = current
+        .iter()
+        .find(|item| {
+            item.id == id
+                && item.command == old.command
+                && item.location == old.location
+                && item.clean_path == old.clean_path
+                && item.enabled == old.enabled
+                && item.phantom == old.phantom
+        })
+        .ok_or("Запись автозагрузки изменилась. Обновите список перед действием")?;
+    Ok(fresh.clone())
+}
+
+fn collect_startup_items() -> Vec<StartupItem> {
+    let mut items = Vec::new();
+    let mut seen_ids = HashSet::new();
+
+    #[cfg(target_os = "windows")]
+    {
+        read_registry_run_items(
+            HKEY_CURRENT_USER,
+            RUN_KEY_PATH,
+            KEY_READ,
+            "HKCU_RUN",
+            "HKCU (Реестр)",
+            true,
+            &mut seen_ids,
+            &mut items,
+        );
+        read_registry_run_items(
+            HKEY_LOCAL_MACHINE,
+            RUN_KEY_PATH,
+            KEY_READ | KEY_WOW64_64KEY,
+            "HKLM_RUN",
+            "HKLM (Система)",
+            true,
+            &mut seen_ids,
+            &mut items,
+        );
+        read_registry_run_items(
+            HKEY_LOCAL_MACHINE,
+            RUN_WOW64_KEY_PATH,
+            KEY_READ | KEY_WOW64_64KEY,
+            "HKLM_WOW64_RUN",
+            "HKLM (Система)",
+            true,
+            &mut seen_ids,
+            &mut items,
+        );
+
+        let disabled_sources = [
+            ("HKCU_RUN", "HKCU (Реестр)"),
+            ("HKLM_RUN", "HKLM (Система)"),
+            ("HKLM_WOW64_RUN", "HKLM (Система)"),
+        ];
+        for (source_tag, location_label) in disabled_sources {
+            let subkey = format!(r"{}\{}", NEXUS_DISABLED_REG_BASE, source_tag);
+            let hive = if source_tag == "HKCU_RUN" {
+                HKEY_CURRENT_USER
+            } else {
+                HKEY_LOCAL_MACHINE
+            };
             read_registry_run_items(
-                HKEY_CURRENT_USER,
-                RUN_KEY_PATH,
+                hive,
+                &subkey,
                 KEY_READ,
-                "HKCU_RUN",
-                "HKCU (Реестр)",
-                true,
-                &mut seen_ids,
-                &mut items,
-            );
-            read_registry_run_items(
-                HKEY_LOCAL_MACHINE,
-                RUN_KEY_PATH,
-                KEY_READ | KEY_WOW64_64KEY,
-                "HKLM_RUN",
-                "HKLM (Система)",
-                true,
-                &mut seen_ids,
-                &mut items,
-            );
-            read_registry_run_items(
-                HKEY_LOCAL_MACHINE,
-                RUN_WOW64_KEY_PATH,
-                KEY_READ | KEY_WOW64_64KEY,
-                "HKLM_WOW64_RUN",
-                "HKLM (Система)",
-                true,
-                &mut seen_ids,
-                &mut items,
-            );
-
-            let disabled_sources = [
-                ("HKCU_RUN", "HKCU (Реестр)"),
-                ("HKLM_RUN", "HKLM (Система)"),
-                ("HKLM_WOW64_RUN", "HKLM (Система)"),
-            ];
-            for (source_tag, location_label) in disabled_sources {
-                let subkey = format!(r"{}\{}", NEXUS_DISABLED_REG_BASE, source_tag);
-                read_registry_run_items(
-                    HKEY_CURRENT_USER,
-                    &subkey,
-                    KEY_READ,
-                    source_tag,
-                    location_label,
-                    false,
-                    &mut seen_ids,
-                    &mut items,
-                );
-            }
-
-            read_registry_run_items(
-                HKEY_CURRENT_USER,
-                NEXUS_DISABLED_REG_BASE,
-                KEY_READ,
-                "HKCU_RUN",
-                "HKCU (Реестр)",
+                source_tag,
+                location_label,
                 false,
                 &mut seen_ids,
                 &mut items,
             );
         }
 
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            let user_startup: PathBuf = Path::new(&appdata)
-                .join("Microsoft")
-                .join("Windows")
-                .join("Start Menu")
-                .join("Programs")
-                .join("Startup");
-            scan_startup_folder(
-                &user_startup,
-                "Папка Автозагрузка",
-                Some(HKEY_CURRENT_USER),
-                &mut items,
-                &mut seen_ids,
-            );
-        }
+        read_registry_run_items(
+            HKEY_CURRENT_USER,
+            NEXUS_DISABLED_REG_BASE,
+            KEY_READ,
+            "HKCU_RUN",
+            "HKCU (Реестр)",
+            false,
+            &mut seen_ids,
+            &mut items,
+        );
+    }
 
-        let program_data = std::env::var("PROGRAMDATA")
-            .or_else(|_| std::env::var("ALLUSERSPROFILE"))
-            .ok();
-        if let Some(program_data) = program_data {
-            let common_startup: PathBuf = Path::new(&program_data)
-                .join("Microsoft")
-                .join("Windows")
-                .join("Start Menu")
-                .join("Programs")
-                .join("Startup");
-            scan_startup_folder(
-                &common_startup,
-                "Общая автозагрузка",
-                Some(HKEY_LOCAL_MACHINE),
-                &mut items,
-                &mut seen_ids,
-            );
+    #[cfg(windows)]
+    for (folder, label, hive) in [
+        (
+            windows::Win32::UI::Shell::FOLDERID_Startup,
+            "Папка Автозагрузка",
+            HKEY_CURRENT_USER,
+        ),
+        (
+            windows::Win32::UI::Shell::FOLDERID_CommonStartup,
+            "Общая автозагрузка",
+            HKEY_LOCAL_MACHINE,
+        ),
+    ] {
+        if let Some(directory) = windows_host::known_folder(&folder) {
+            scan_startup_folder(&directory, label, Some(hive), &mut items, &mut seen_ids);
         }
+    }
 
-        #[cfg(target_os = "windows")]
-        {
-            append_msix_startup(&mut items, &mut seen_ids);
-            append_orphan_approved(&mut items, &mut seen_ids);
-        }
+    #[cfg(target_os = "windows")]
+    {
+        append_msix_startup(&mut items, &mut seen_ids);
+        append_orphan_approved(&mut items, &mut seen_ids);
+    }
 
-        items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-        Ok(items)
-    })
-    .await
-    .map_err(|e| format!("Ошибка потока чтения автозагрузки: {e}"))?
+    items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    items
 }
 
 fn pretty_store_name(family: &str) -> String {
@@ -2207,7 +2590,7 @@ fn collect_scheduled_task_names() -> HashSet<String> {
         walk_task_tree(&root, &mut names, 0);
     }
 
-    let mut cmd = Command::new("schtasks");
+    let mut cmd = crate::windows_host::system_command("schtasks");
     cmd.args(["/query", "/fo", "csv"]);
     cmd.creation_flags(CREATE_NO_WINDOW);
     if let Ok(output) = cmd.output() {
@@ -2357,7 +2740,7 @@ fn decode_command_output(bytes: &[u8]) -> String {
 }
 
 fn hidden_powershell(script: &str) -> Result<String, String> {
-    let mut cmd = Command::new("powershell");
+    let mut cmd = crate::windows_host::system_command("powershell");
     cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -2443,7 +2826,7 @@ fn split_csv_line(line: &str) -> Vec<String> {
 
 #[allow(dead_code)]
 fn append_logon_tasks(items: &mut Vec<StartupItem>, seen_ids: &mut HashSet<String>) {
-    let mut cmd = Command::new("schtasks");
+    let mut cmd = crate::windows_host::system_command("schtasks");
     cmd.args(["/query", "/fo", "csv", "/v"]);
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -2503,54 +2886,245 @@ fn append_logon_tasks(items: &mut Vec<StartupItem>, seen_ids: &mut HashSet<Strin
     }
 }
 
+#[cfg(windows)]
+fn rename_startup_file(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
+    use windows::core::PCWSTR;
+    let source: Vec<_> = source.as_os_str().encode_wide().chain(Some(0)).collect();
+    let destination: Vec<_> = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    unsafe {
+        MoveFileExW(
+            PCWSTR(source.as_ptr()),
+            PCWSTR(destination.as_ptr()),
+            MOVE_FILE_FLAGS(0),
+        )
+    }
+    .map_err(|_| std::io::Error::last_os_error())
+}
+
+fn startup_file_exists(path: &Path) -> Result<bool, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && !is_reparse_meta(&meta) => Ok(true),
+        Ok(_) => Err("Запись автозагрузки не является обычным файлом".into()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+#[cfg(windows)]
+fn pin_startup_source_parent(path: &str) -> Result<Vec<std::fs::File>, String> {
+    let parent = Path::new(path.trim())
+        .parent()
+        .ok_or("Каталог автозагрузки недоступен")?;
+    cleanup_fs::pin_root(parent)
+        .map_err(|err| format!("Не удалось зафиксировать каталог автозагрузки: {err}"))
+}
+
 fn toggle_startup_folder_entry_in_dirs(
     raw_base_path: &str,
     enable: bool,
     allowed_dirs: &[PathBuf],
-) -> Result<String, String> {
-    let (base_path, disabled_path, file_name) =
+) -> Result<(String, bool), String> {
+    #[cfg(windows)]
+    let _pinned = pin_startup_source_parent(raw_base_path)?;
+    let (base, disabled, file_name) =
         validate_startup_folder_item_paths(raw_base_path, allowed_dirs)?;
-    if enable {
-        if disabled_path.exists() {
-            let _ = validate_startup_folder_item_paths(raw_base_path, allowed_dirs)?;
-            std::fs::rename(&disabled_path, &base_path).map_err(|e| {
-                format!("Не удалось включить ярлык автозагрузки (проверьте права доступа): {e}")
-            })?;
-        }
-    } else if base_path.exists() {
-        let _ = validate_startup_folder_item_paths(raw_base_path, allowed_dirs)?;
-        std::fs::rename(&base_path, &disabled_path).map_err(|e| {
-            format!("Не удалось отключить ярлык автозагрузки (проверьте права доступа): {e}")
-        })?;
+    if startup_file_exists(&base)? && startup_file_exists(&disabled)? {
+        return Err(
+            "Активная и отключённая записи существуют одновременно. Перезапись запрещена.".into(),
+        );
     }
-    Ok(file_name)
+    let (from, to) = if enable {
+        (&disabled, &base)
+    } else {
+        (&base, &disabled)
+    };
+    let moved = startup_file_exists(from)?;
+    if moved {
+        #[cfg(windows)]
+        rename_startup_file(from, to)
+            .map_err(|err| format!("Не удалось переключить запись автозагрузки: {err}"))?;
+        #[cfg(not(windows))]
+        std::fs::rename(from, to)
+            .map_err(|err| format!("Не удалось переключить запись автозагрузки: {err}"))?;
+    }
+    Ok((file_name, moved))
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum StartupToggleStatus {
+    Applied,
+    Unchanged,
+    Partial,
+    Failed,
+    Unconfirmed,
+}
+
+#[derive(Serialize)]
+struct StartupToggle {
+    status: StartupToggleStatus,
+    item: Option<StartupItem>,
+    detail: Option<String>,
+}
+
+struct StartupWriteFailure {
+    detail: String,
+    prior_change: bool,
+}
+
+impl From<String> for StartupWriteFailure {
+    fn from(detail: String) -> Self {
+        Self {
+            detail,
+            prior_change: false,
+        }
+    }
+}
+
+impl From<&str> for StartupWriteFailure {
+    fn from(detail: &str) -> Self {
+        detail.to_owned().into()
+    }
 }
 
 #[tauri::command]
-fn toggle_startup_item(id: String, enable: bool) -> Result<(), String> {
+async fn toggle_startup_item(id: String, enable: bool) -> Result<StartupToggle, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut snapshot = STARTUP_SNAPSHOT
+            .lock()
+            .map_err(|_| "Список автозагрузки недоступен")?;
+        let item = verified_startup_item(&snapshot.items, &collect_startup_items(), &id)?;
+        let response = if item.enabled == enable {
+            StartupToggle {
+                status: StartupToggleStatus::Unchanged,
+                item: Some(item),
+                detail: Some(if enable { "Автозапуск уже включён." } else { "Автозапуск уже отключён." }.into()),
+            }
+        } else if enable && !item.file_exists {
+            StartupToggle {
+                status: StartupToggleStatus::Failed,
+                item: Some(item),
+                detail: Some("Исходный файл отсутствует или недоступен. Сведения для восстановления сохранены.".into()),
+            }
+        } else {
+            toggle_and_verify_startup(
+                &mut snapshot,
+                &item,
+                enable,
+                toggle_verified_startup_item,
+                collect_startup_items,
+            )
+        };
+        Ok(response)
+    })
+    .await
+    .map_err(|err| format!("Ошибка изменения автозагрузки: {err}"))?
+}
+
+fn same_startup_target(before: &StartupItem, after: &StartupItem) -> bool {
+    fn strip_disabled(path: &str) -> &str {
+        let split = path.len().saturating_sub(".disabled".len());
+        if path
+            .get(split..)
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".disabled"))
+        {
+            &path[..split]
+        } else {
+            path
+        }
+    }
+    let same_path = |a: &str, b: &str| {
+        a == b
+            || (before.id.starts_with("dir|")
+                && strip_disabled(a).eq_ignore_ascii_case(strip_disabled(b)))
+    };
+    before.id == after.id
+        && before.location == after.location
+        && before.phantom == after.phantom
+        && same_path(&before.command, &after.command)
+        && same_path(&before.clean_path, &after.clean_path)
+}
+
+fn toggle_and_verify_startup(
+    snapshot: &mut StartupSnapshot,
+    item: &StartupItem,
+    enabled: bool,
+    apply: impl FnOnce(&StartupItem, bool) -> Result<(), StartupWriteFailure>,
+    read: impl FnOnce() -> Vec<StartupItem>,
+) -> StartupToggle {
+    snapshot.observed_at = None;
+    let result = apply(item, enabled);
+    let mut current = read().into_iter().filter(|next| next.id == item.id);
+    let verified = current
+        .next()
+        .filter(|next| current.next().is_none() && same_startup_target(item, next));
+    if let Some(next) = &verified {
+        snapshot.items.insert(item.id.clone(), next.clone());
+    } else {
+        snapshot.items.remove(&item.id);
+    }
+    let (status, detail) = match (result, &verified) {
+        (Ok(()), Some(next)) if next.enabled == enabled => (StartupToggleStatus::Applied, None),
+        (Ok(()), _) => (
+            StartupToggleStatus::Unconfirmed,
+            Some("Новое состояние не подтверждено.".into()),
+        ),
+        (Err(error), observed) => {
+            let status = if error.prior_change
+                || observed
+                    .as_ref()
+                    .is_some_and(|next| next.enabled != item.enabled)
+            {
+                StartupToggleStatus::Partial
+            } else if observed.is_some() {
+                StartupToggleStatus::Failed
+            } else {
+                StartupToggleStatus::Unconfirmed
+            };
+            (status, Some(error.detail))
+        }
+    };
+    StartupToggle {
+        status,
+        item: verified,
+        detail,
+    }
+}
+
+fn toggle_verified_startup_item(
+    item: &StartupItem,
+    enable: bool,
+) -> Result<(), StartupWriteFailure> {
+    let id = item.id.as_str();
     if id.starts_with("approved|") {
         return Err(
-            "Осиротевшую запись реестра нельзя переключить — её можно только удалить".to_string(),
+            "Осиротевшую запись реестра нельзя переключить — её можно только удалить".into(),
         );
     }
 
     if let Some(base_path) = id.strip_prefix("dir|") {
-        let file_name =
+        let (file_name, moved) =
             toggle_startup_folder_entry_in_dirs(base_path, enable, &allowed_startup_folders())?;
         if enable {
             #[cfg(target_os = "windows")]
             {
                 let folder_approved = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder";
-                let _ = restore_startup_approved_if_disabled(
-                    HKEY_CURRENT_USER,
-                    folder_approved,
-                    &file_name,
-                );
-                let _ = restore_startup_approved_if_disabled(
-                    HKEY_LOCAL_MACHINE,
-                    folder_approved,
-                    &file_name,
-                );
+                let hive = if item.location == "Общая автозагрузка" {
+                    HKEY_LOCAL_MACHINE
+                } else {
+                    HKEY_CURRENT_USER
+                };
+                restore_startup_approved_if_disabled(hive, folder_approved, &file_name, None)
+                    .map_err(|detail| StartupWriteFailure {
+                        detail,
+                        prior_change: moved,
+                    })?;
             }
         }
         return Ok(());
@@ -2561,15 +3135,24 @@ fn toggle_startup_item(id: String, enable: bool) -> Result<(), String> {
         let mut parts = rest.splitn(2, '|');
         let family = parts.next().ok_or("Не указано приложение Store")?;
         let task = parts.next().ok_or("Не указана задача Store")?;
+        if [family, task]
+            .iter()
+            .any(|part| part.is_empty() || part.contains(['\\', '/', '|', '\0']))
+        {
+            return Err("Недопустимый идентификатор задачи Store".into());
+        }
         let task_path = format!(
             r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData\{family}\StartupTasks\{task}"
         );
+        let transaction = winreg::transaction::Transaction::new().map_err(|err| err.to_string())?;
         let key = RegKey::predef(HKEY_CURRENT_USER)
-            .open_subkey_with_flags(&task_path, KEY_SET_VALUE)
+            .open_subkey_transacted_with_flags(&task_path, &transaction, KEY_READ | KEY_SET_VALUE)
             .map_err(|e| format!("Не удалось открыть задачу автозапуска Store: {e}"))?;
+        verify_msix_state(&key, item.enabled)?;
         let next_state: u32 = if enable { 2 } else { 1 };
         key.set_value("State", &next_state)
             .map_err(|e| format!("Не удалось изменить состояние задачи Store: {e}"))?;
+        transaction.commit().map_err(|err| err.to_string())?;
         return Ok(());
     }
 
@@ -2577,7 +3160,8 @@ fn toggle_startup_item(id: String, enable: bool) -> Result<(), String> {
     if let Some(rest) = id.strip_prefix("reg|") {
         let mut parts = rest.splitn(2, '|');
         let source_tag = parts.next().ok_or("Некорректный ID записи реестра")?;
-        let value_name = parts.next().ok_or("Не указано имя параметра реестра")?;
+        parts.next().ok_or("Не указано имя параметра реестра")?;
+        let value_name = item.name.as_str();
 
         let (active_root, active_subkey, approved_root, approved_subkey) = match source_tag {
             "HKCU_RUN" => (
@@ -2598,91 +3182,159 @@ fn toggle_startup_item(id: String, enable: bool) -> Result<(), String> {
                 HKEY_LOCAL_MACHINE,
                 r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run32",
             ),
-            _ => return Err(format!("Неизвестный источник реестра: {}", source_tag)),
+            _ => return Err(format!("Неизвестный источник реестра: {}", source_tag).into()),
         };
 
-        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-        let active_hive = RegKey::predef(active_root);
-        let backup_subkey_path = format!(r"{}\{}", NEXUS_DISABLED_REG_BASE, source_tag);
-
-        if !enable {
-            let active_key = active_hive
-                .open_subkey_with_flags(active_subkey, KEY_READ | KEY_SET_VALUE | KEY_WOW64_64KEY)
-                .map_err(|e| {
-                    format!(
-                        "Не удалось открыть ветку реестра для изменения (для HKLM требуются права администратора): {}",
-                        e
-                    )
-                })?;
-
-            let command: String = active_key
-                .get_value(value_name)
-                .map_err(|e| format!("Не удалось прочитать значение '{}': {}", value_name, e))?;
-
-            let (backup_key, _) = hkcu
-                .create_subkey(&backup_subkey_path)
-                .map_err(|e| format!("Не удалось создать резервный ключ автозагрузки: {}", e))?;
-
-            backup_key
-                .set_value(value_name, &command)
-                .map_err(|e| format!("Не удалось сохранить резервную копию записи: {}", e))?;
-
-            if let Err(e) = active_key.delete_value(value_name) {
-                let _ = backup_key.delete_value(value_name);
-                return Err(format!("Не удалось удалить запись из автозагрузки: {}", e));
-            }
-        } else {
-            // Сначала проверяем, не осталась ли запись в активной ветке Run,
-            // будучи отключённой через стандартный Диспетчер задач Windows (StartupApproved\Run).
-            let already_in_active = active_hive
-                .open_subkey_with_flags(active_subkey, KEY_READ | KEY_WOW64_64KEY)
-                .and_then(|key| key.get_value::<String, _>(value_name))
-                .is_ok();
-
-            let backup_entry = hkcu
-                .open_subkey_with_flags(&backup_subkey_path, KEY_READ | KEY_SET_VALUE)
-                .and_then(|key| key.get_value::<String, _>(value_name).map(|cmd| (key, cmd)))
-                .or_else(|_| {
-                    hkcu.open_subkey_with_flags(NEXUS_DISABLED_REG_BASE, KEY_READ | KEY_SET_VALUE)
-                        .and_then(|key| {
-                            key.get_value::<String, _>(value_name).map(|cmd| (key, cmd))
-                        })
-                });
-
-            if let Ok((backup_key, command)) = backup_entry {
-                let active_key = active_hive
-                    .open_subkey_with_flags(active_subkey, KEY_SET_VALUE | KEY_WOW64_64KEY)
-                    .map_err(|e| {
-                        format!(
-                            "Не удалось открыть ветку автозагрузки для записи (для HKLM нужны права администратора): {}",
-                            e
-                        )
-                    })?;
-
-                active_key
-                    .set_value(value_name, &command)
-                    .map_err(|e| format!("Не удалось восстановить запись в Run: {}", e))?;
-
-                let _ = backup_key.delete_value(value_name);
-                let _ = restore_startup_approved_if_disabled(
-                    approved_root,
-                    approved_subkey,
-                    value_name,
-                );
-            } else if already_in_active {
-                restore_startup_approved_if_disabled(approved_root, approved_subkey, value_name)?;
-            } else {
-                return Err(format!(
-                    "Резервная запись для '{}' не найдена в реестре",
-                    value_name
-                ));
-            }
-        }
+        move_verified_run_value(
+            active_root,
+            active_subkey,
+            approved_root,
+            approved_subkey,
+            source_tag,
+            value_name,
+            &item.command,
+            enable,
+        )?;
 
         return Ok(());
     }
 
-    Err("Данный тип записи автозагрузки не поддерживает переключение".to_string())
+    Err("Данный тип записи автозагрузки не поддерживает переключение".into())
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn move_verified_run_value(
+    hive: winreg::HKEY,
+    active_path: &str,
+    approval_hive: winreg::HKEY,
+    approval_path: &str,
+    source: &str,
+    name: &str,
+    command: &str,
+    enable: bool,
+) -> Result<(), String> {
+    use startup::RunStep;
+    use winreg::{RegValue, transaction::Transaction, types::FromRegValue};
+
+    let transaction = Transaction::new().map_err(|err| err.to_string())?;
+    let hive = RegKey::predef(hive);
+    let flags = KEY_READ | KEY_SET_VALUE | KEY_WOW64_64KEY;
+    let backup_path = format!(r"{NEXUS_DISABLED_REG_BASE}\{source}");
+    let read = |path: &str| -> Result<_, String> {
+        let key = match hive.open_subkey_transacted_with_flags(path, &transaction, flags) {
+            Ok(key) => key,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(startup_registry_error(
+                    "Не удалось открыть раздел автозагрузки",
+                    err,
+                ));
+            }
+        };
+        match key.get_raw_value(name) {
+            Ok(value) if matches!(value.vtype, RegType::REG_SZ | RegType::REG_EXPAND_SZ) => {
+                Ok(Some((key, value)))
+            }
+            Ok(_) => Err("Формат записи автозагрузки не поддерживается. Данные сохранены.".into()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(startup_registry_error(
+                "Не удалось прочитать запись автозагрузки",
+                err,
+            )),
+        }
+    };
+    let active = read(active_path)?;
+    let backup = read(&backup_path)?;
+    let legacy = if source == "HKCU_RUN" {
+        read(NEXUS_DISABLED_REG_BASE)?
+    } else {
+        None
+    };
+    fn raw(entry: &Option<(RegKey, RegValue)>) -> Option<&RegValue> {
+        entry.as_ref().map(|(_, value)| value)
+    }
+    let change = startup::plan_run(raw(&active), raw(&backup), raw(&legacy), enable, |value| {
+        String::from_reg_value(value).is_ok_and(|current| current == command)
+    })?;
+
+    change.apply(|step| -> Result<(), String> {
+        match step {
+            RunStep::WriteActive => {
+                let original = raw(&backup)
+                    .or(raw(&legacy))
+                    .ok_or("Резервная запись требует восстановления.")?;
+                let (run, _) = hive
+                    .create_subkey_transacted_with_flags(active_path, &transaction, flags)
+                    .map_err(|err| {
+                        startup_registry_error("Не удалось открыть Run для восстановления", err)
+                    })?;
+                // A separately opened transaction cannot authorize replacing a newly appeared value.
+                match run.get_raw_value(name) {
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Ok(_) => return Err("Запись Run появилась извне. Обновите список.".into()),
+                    Err(err) => {
+                        return Err(startup_registry_error("Не удалось подтвердить Run", err));
+                    }
+                }
+                run.set_raw_value(name, original)
+                    .map_err(|err| startup_registry_error("Не удалось восстановить Run", err))
+            }
+            RunStep::Approve => restore_startup_approved_if_disabled(
+                approval_hive,
+                approval_path,
+                name,
+                Some(&transaction),
+            ),
+            RunStep::RetireCopies => {
+                for (key, _) in [&backup, &legacy].into_iter().filter_map(Option::as_ref) {
+                    key.delete_value(name).map_err(|err| {
+                        startup_registry_error("Восстановление не завершено", err)
+                    })?;
+                }
+                Ok(())
+            }
+            RunStep::SaveCopy => {
+                let original = raw(&active).ok_or("Активная запись Run отсутствует.")?;
+                let (key, _) = hive
+                    .create_subkey_transacted_with_flags(&backup_path, &transaction, flags)
+                    .map_err(|err| {
+                        startup_registry_error("Не удалось открыть резервный раздел", err)
+                    })?;
+                match key.get_raw_value(name) {
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Ok(_) => return Err("Резервная запись изменилась. Обновите список.".into()),
+                    Err(err) => {
+                        return Err(startup_registry_error(
+                            "Не удалось проверить резервную запись",
+                            err,
+                        ));
+                    }
+                }
+                key.set_raw_value(name, original).map_err(|err| {
+                    startup_registry_error("Не удалось сохранить резервную запись", err)
+                })
+            }
+            RunStep::RemoveActive => {
+                let (run, _) = active.as_ref().ok_or("Активная запись Run отсутствует.")?;
+                run.delete_value(name)
+                    .map_err(|err| startup_registry_error("Не удалось отключить запись Run", err))
+            }
+        }
+    })?;
+    drop((active, backup, legacy));
+    transaction
+        .commit()
+        .map_err(|err| startup_registry_error("Изменения автозагрузки не сохранены", err))
+}
+
+#[cfg(windows)]
+fn startup_registry_error(context: &str, error: std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
+        format!("{context}. Недостаточно прав.")
+    } else {
+        format!("{context}: {error}")
+    }
 }
 
 fn startup_target_exists(clean_path: &str) -> bool {
@@ -2693,41 +3345,19 @@ fn startup_target_exists(clean_path: &str) -> bool {
     if !path.exists() {
         return false;
     }
-    if clean_path.to_ascii_lowercase().contains(".lnk") {
+    if startup::is_shortcut(path) {
         return shortcut_target(path).is_some_and(|target| Path::new(&target).exists());
     }
     true
 }
 
 fn shortcut_target(path: &Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
-    let raw = parse_shell_link_target(&bytes).or_else(|| find_embedded_path(&bytes));
-    let raw = raw.or_else(|| shortcut_target_via_shell(path))?;
-    let expanded = expand_environment_path(raw.trim().trim_matches('"'));
-    if expanded.is_empty() {
-        return None;
-    }
-    let target = Path::new(&expanded);
-    if target.is_absolute() {
-        Some(expanded)
-    } else {
-        path.parent()
-            .map(|parent| parent.join(target).to_string_lossy().into_owned())
-            .or(Some(expanded))
-    }
-}
-
-fn shortcut_target_via_shell(path: &Path) -> Option<String> {
-    let escaped = path.to_string_lossy().replace('\'', "''");
-    let script =
-        format!("(New-Object -ComObject WScript.Shell).CreateShortcut('{escaped}').TargetPath");
-    let text = hidden_powershell(&script).ok()?;
-    let line = text
-        .lines()
-        .find(|line| !line.trim().is_empty())?
-        .trim()
-        .to_string();
-    if line.is_empty() { None } else { Some(line) }
+    let bytes = startup::shortcut_bytes(path)?;
+    let raw = parse_shell_link_target(&bytes)
+        .or_else(|| startup::link_string(&bytes, 0x08))
+        .or_else(|| startup::shell_link_path(path))
+        .or_else(|| find_embedded_path(&bytes))?;
+    startup::link_path(path, &raw).map(|path| path.to_string_lossy().into_owned())
 }
 
 fn read_cstr(bytes: &[u8], offset: usize) -> Option<String> {
@@ -2894,13 +3524,8 @@ fn find_embedded_path(bytes: &[u8]) -> Option<String> {
     None
 }
 
-fn startup_delete_error(err: &dyn std::fmt::Display) -> String {
-    let text = err.to_string().to_lowercase();
-    if text.contains("os error 5")
-        || text.contains("access is denied")
-        || text.contains("отказано")
-        || text.contains("доступ")
-    {
+fn startup_delete_error(err: &std::io::Error) -> String {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
         "Для удаления системной записи требуются права Администратора (кнопка в шапке)".to_string()
     } else {
         format!("Не удалось удалить запись: {err}")
@@ -2918,38 +3543,60 @@ fn remove_startup_folder_entry_in_dirs(
     raw_base_path: &str,
     allowed_dirs: &[PathBuf],
 ) -> Result<String, String> {
+    #[cfg(windows)]
+    let _pinned = pin_startup_source_parent(raw_base_path)?;
     let (base_path, disabled_path, file_name) =
         validate_startup_folder_item_paths(raw_base_path, allowed_dirs)?;
-    for path in [&base_path, &disabled_path] {
-        match std::fs::symlink_metadata(path) {
-            Ok(meta) => {
-                if meta.is_dir() || is_reparse_meta(&meta) {
-                    return Err(
-                        "Запрещено удаление подкаталогов, симлинков и reparse points".to_string(),
-                    );
-                }
-                std::fs::remove_file(path)
-                    .map_err(|e| format!("Не удалось удалить файл автозапуска: {e}"))?;
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(format!("Ошибка доступа к файлу автозапуска: {err}"));
-            }
-        }
+    let active = startup_file_exists(&base_path)?;
+    let dormant = startup_file_exists(&disabled_path)?;
+    if active && dormant {
+        return Err("Найдены две записи с одинаковым именем. Удаление остановлено.".into());
     }
+    let target = if active {
+        &base_path
+    } else if dormant {
+        &disabled_path
+    } else {
+        return Err("Файл автозагрузки больше не существует".into());
+    };
+    #[cfg(windows)]
+    cleanup_fs::delete_verified_file(
+        target,
+        _pinned.last().ok_or("Каталог автозагрузки недоступен")?,
+    )
+    .map_err(|err| format!("Не удалось удалить файл автозапуска: {err}"))?;
+    #[cfg(not(windows))]
+    std::fs::remove_file(target)
+        .map_err(|err| format!("Не удалось удалить файл автозапуска: {err}"))?;
     Ok(file_name)
 }
 
 #[tauri::command]
-fn remove_startup_entry(entry_id: String, source: String) -> Result<(), String> {
-    let entry_id = entry_id.trim().to_string();
+async fn remove_startup_entry(entry_id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut snapshot = STARTUP_SNAPSHOT
+            .lock()
+            .map_err(|_| "Список автозагрузки недоступен")?;
+        let item = verified_startup_item(&snapshot.items, &collect_startup_items(), &entry_id)?;
+        remove_verified_startup_entry(&item)?;
+        snapshot.items.remove(&entry_id);
+        snapshot.observed_at = None;
+        Ok(())
+    })
+    .await
+    .map_err(|err| format!("Ошибка удаления записи автозагрузки: {err}"))?
+}
+
+fn remove_verified_startup_entry(item: &StartupItem) -> Result<(), String> {
+    let source = item.location.as_str();
+    let entry_id = item.id.as_str();
     if entry_id.is_empty() {
         return Err("Не указана запись автозагрузки".to_string());
     }
 
     if let Some(base_path) = entry_id.strip_prefix("dir|") {
         let file_name = remove_startup_folder_entry_in_dirs(base_path, &allowed_startup_folders())?;
-        settings::record_startup_removal(&entry_id, &source);
+        settings::record_startup_removal(entry_id, source);
         let _ = delete_registry_value(
             HKEY_CURRENT_USER,
             r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder",
@@ -2962,7 +3609,8 @@ fn remove_startup_entry(entry_id: String, source: String) -> Result<(), String> 
     if let Some(rest) = entry_id.strip_prefix("reg|") {
         let mut parts = rest.splitn(2, '|');
         let source_tag = parts.next().ok_or("Некорректный ID записи реестра")?;
-        let value_name = parts.next().ok_or("Не указано имя параметра реестра")?;
+        parts.next().ok_or("Не указано имя параметра реестра")?;
+        let value_name = item.name.as_str();
         let (active_root, active_subkey, approved_root, approved_subkey) = match source_tag {
             "HKCU_RUN" => (
                 HKEY_CURRENT_USER,
@@ -2984,11 +3632,45 @@ fn remove_startup_entry(entry_id: String, source: String) -> Result<(), String> 
             ),
             _ => return Err(format!("Неизвестный источник реестра: {source_tag}")),
         };
-        delete_registry_value(active_root, active_subkey, value_name)?;
+        let backup_path = format!(r"{NEXUS_DISABLED_REG_BASE}\{source_tag}");
+        let hive = RegKey::predef(active_root);
+        let mut removed = false;
+        for key_path in [
+            Some(active_subkey),
+            Some(backup_path.as_str()),
+            (source_tag == "HKCU_RUN").then_some(NEXUS_DISABLED_REG_BASE),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let key = match hive
+                .open_subkey_with_flags(key_path, KEY_READ | KEY_SET_VALUE | KEY_WOW64_64KEY)
+            {
+                Ok(key) => key,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(startup_delete_error(&err)),
+            };
+            match key.get_value::<String, _>(value_name) {
+                Ok(current) if current == item.command => {
+                    key.delete_value(value_name)
+                        .map_err(|err| startup_delete_error(&err))?;
+                    removed = true;
+                    break;
+                }
+                Ok(_) => {
+                    return Err(
+                        "Содержимое записи автозагрузки изменилось. Обновите список.".into(),
+                    );
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(startup_delete_error(&err)),
+            }
+        }
+        if !removed {
+            return Err("Запись автозагрузки отсутствует".into());
+        }
         let _ = delete_registry_value(approved_root, approved_subkey, value_name);
-        let backup = format!(r"{NEXUS_DISABLED_REG_BASE}\{source_tag}");
-        let _ = delete_registry_value(HKEY_CURRENT_USER, &backup, value_name);
-        settings::record_startup_removal(&entry_id, &source);
+        settings::record_startup_removal(entry_id, source);
         return Ok(());
     }
 
@@ -3010,7 +3692,7 @@ fn remove_startup_entry(entry_id: String, source: String) -> Result<(), String> 
             r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
         };
         delete_registry_value(hive, subkey, value_name)?;
-        settings::record_startup_removal(&entry_id, &source);
+        settings::record_startup_removal(entry_id, source);
         return Ok(());
     }
 
@@ -3019,70 +3701,62 @@ fn remove_startup_entry(entry_id: String, source: String) -> Result<(), String> 
         let mut parts = rest.splitn(2, '|');
         let family = parts.next().ok_or("Не указано приложение Store")?;
         let task = parts.next().ok_or("Не указана задача Store")?;
+        if [family, task]
+            .iter()
+            .any(|part| part.is_empty() || part.contains(['\\', '/', '|', '\0']))
+        {
+            return Err("Недопустимый идентификатор задачи Store".into());
+        }
         let parent = format!(
             r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData\{family}\StartupTasks"
         );
-        RegKey::predef(HKEY_CURRENT_USER)
-            .open_subkey_with_flags(&parent, KEY_WRITE)
-            .and_then(|key| key.delete_subkey_all(task))
-            .map_err(|e| format!("Не удалось удалить задачу Store: {e}"))?;
-        settings::record_startup_removal(&entry_id, &source);
+        let transaction = winreg::transaction::Transaction::new().map_err(|err| err.to_string())?;
+        let parent = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey_transacted_with_flags(&parent, &transaction, KEY_READ | KEY_WRITE)
+            .map_err(|err| format!("Не удалось открыть раздел задач Store: {err}"))?;
+        let key = parent
+            .open_subkey_transacted(task, &transaction)
+            .map_err(|err| format!("Не удалось открыть задачу Store: {err}"))?;
+        verify_msix_state(&key, item.enabled)?;
+        parent
+            .delete_subkey_transacted(task, &transaction)
+            .map_err(|err| format!("Не удалось удалить задачу Store: {err}"))?;
+        transaction.commit().map_err(|err| err.to_string())?;
+        settings::record_startup_removal(entry_id, source);
         return Ok(());
-    }
-
-    #[cfg(target_os = "windows")]
-    if let Some(name) = entry_id.strip_prefix("cim|") {
-        let mut removed = false;
-        for (root, subkey) in [
-            (HKEY_CURRENT_USER, RUN_KEY_PATH),
-            (HKEY_LOCAL_MACHINE, RUN_KEY_PATH),
-            (HKEY_LOCAL_MACHINE, RUN_WOW64_KEY_PATH),
-        ] {
-            if let Ok(key) =
-                RegKey::predef(root).open_subkey_with_flags(subkey, KEY_READ | KEY_SET_VALUE)
-            {
-                let names: Vec<String> = key
-                    .enum_values()
-                    .filter_map(|item| item.ok().map(|(value_name, _)| value_name))
-                    .collect();
-                for value_name in names {
-                    if value_name.eq_ignore_ascii_case(name) {
-                        key.delete_value(&value_name).map_err(|e| {
-                            format!("Не удалось удалить запись «{value_name}»: {e}")
-                        })?;
-                        removed = true;
-                    }
-                }
-            }
-        }
-        if !removed {
-            return Err(format!("Запись «{name}» не найдена в реестре ({source})"));
-        }
-        settings::record_startup_removal(&entry_id, &source);
-        return Ok(());
-    }
-
-    #[cfg(target_os = "windows")]
-    if let Some(task) = entry_id.strip_prefix("task|") {
-        let mut cmd = Command::new("schtasks");
-        cmd.args(["/Delete", "/TN", task, "/F"]);
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        let output = cmd
-            .output()
-            .map_err(|e| format!("Не удалось запустить schtasks: {e}"))?;
-        if output.status.success() {
-            settings::record_startup_removal(&entry_id, &source);
-            return Ok(());
-        }
-        let stderr = decode_command_output(&output.stderr);
-        return Err(if stderr.trim().is_empty() {
-            format!("Не удалось удалить задачу планировщика ({source})")
-        } else {
-            stderr
-        });
     }
 
     Err(format!("Неизвестный формат записи автозагрузки ({source})"))
+}
+
+#[cfg(windows)]
+fn verify_msix_state(key: &RegKey, previously_enabled: bool) -> Result<(), String> {
+    let state = key
+        .get_value::<u32, _>("State")
+        .map_err(|err| format!("Windows не предоставила состояние задачи Store: {err}"))?;
+    verify_msix_state_value(state, previously_enabled)
+}
+
+fn verify_msix_state_value(state: u32, previously_enabled: bool) -> Result<(), String> {
+    if state > 2 {
+        return Err(
+            "Задача Store управляется политикой Windows или имеет неизвестное состояние".into(),
+        );
+    }
+    if (state == 2) != previously_enabled {
+        return Err("Состояние задачи Store изменилось. Обновите список.".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn msix_policy_and_stale_targets_cannot_be_mutated() {
+    assert!(verify_msix_state_value(0, false).is_ok());
+    assert!(verify_msix_state_value(1, false).is_ok());
+    assert!(verify_msix_state_value(2, true).is_ok());
+    assert!(verify_msix_state_value(2, false).is_err());
+    assert!(verify_msix_state_value(3, false).is_err());
+    assert!(verify_msix_state_value(4, true).is_err());
 }
 
 fn explorer_display_path(path: &Path) -> String {
@@ -3098,7 +3772,7 @@ fn explorer_display_path(path: &Path) -> String {
 }
 
 fn spawn_explorer_select(shown: &str) -> Result<(), String> {
-    let mut cmd = Command::new("explorer");
+    let mut cmd = crate::windows_host::system_command("explorer");
     #[cfg(target_os = "windows")]
     cmd.raw_arg(format!("/select,\"{shown}\""));
     #[cfg(not(target_os = "windows"))]
@@ -3108,7 +3782,7 @@ fn spawn_explorer_select(shown: &str) -> Result<(), String> {
 }
 
 fn spawn_explorer_folder(shown: &str) -> Result<(), String> {
-    let mut cmd = Command::new("explorer");
+    let mut cmd = crate::windows_host::system_command("explorer");
     #[cfg(target_os = "windows")]
     cmd.raw_arg(format!("\"{shown}\""));
     #[cfg(not(target_os = "windows"))]
@@ -3232,7 +3906,42 @@ const SCAN_COUNT: usize = 2;
 const SCAN_AGGREGATION: usize = 3;
 const SCAN_TREE: usize = 4;
 
+const MAX_INDEX_OBJECTS: u64 = 250_000;
+const MAX_INDEX_ESTIMATED_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_INDEX_DEPTH: usize = 64;
+
+struct IndexBudget {
+    objects: AtomicU64,
+    estimated_bytes: AtomicU64,
+}
+
+impl Default for IndexBudget {
+    fn default() -> Self {
+        Self {
+            objects: AtomicU64::new(MAX_INDEX_OBJECTS),
+            estimated_bytes: AtomicU64::new(MAX_INDEX_ESTIMATED_BYTES),
+        }
+    }
+}
+
+impl IndexBudget {
+    fn reserve(&self, name: &std::ffi::OsStr) -> bool {
+        // Allow space for the record plus the temporary directory path and allocator overhead.
+        let cost = 192 + name.len() as u64 * 3;
+        self.objects
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .is_ok()
+            && self
+                .estimated_bytes
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                    n.checked_sub(cost)
+                })
+                .is_ok()
+    }
+}
+
 struct ScanShared {
+    budget: IndexBudget,
     folders: AtomicU64,
     excluded: AtomicU64,
     profiling: bool,
@@ -3246,6 +3955,22 @@ struct ScanShared {
     access_denied_dirs: AtomicU64,
     skipped_files: AtomicU64,
     skipped_samples: Mutex<Vec<String>>,
+    issues: [AtomicU64; storage_index::ScanIssue::ALL.len()],
+    issue_samples: [Mutex<Vec<String>>; storage_index::ScanIssue::ALL.len()],
+}
+
+fn record_scan_issue(
+    shared: &ScanShared,
+    reason: storage_index::ScanIssue,
+    path: impl FnOnce() -> PathBuf,
+) {
+    let index = reason as usize;
+    let total = shared.issues[index].fetch_add(1, Ordering::Relaxed);
+    if total < 512
+        && let Ok(mut entries) = shared.issue_samples[index].lock()
+    {
+        entries.push(path().to_string_lossy().into_owned());
+    }
 }
 
 fn record_skipped_sample(shared: &ScanShared, path: &Path, is_permission_denied: bool) {
@@ -3391,10 +4116,11 @@ fn timed_scan_step<T>(enabled: bool, sum: &mut u64, work: impl FnOnce() -> T) ->
 fn scan_worker_loop(
     path: &Path,
     depth: usize,
+    parent: Option<&std::fs::File>,
     shared: &ScanShared,
     token: &AtomicBool,
 ) -> storage_index::ScannedFolder {
-    use storage_index::{ScannedFile, ScannedFolder};
+    use storage_index::{ScanIssue, ScannedFile, ScannedFolder, unix_ms};
     let mut folder = ScannedFolder {
         name: path.file_name().map(Box::from).unwrap_or_default(),
         ..Default::default()
@@ -3403,17 +4129,66 @@ fn scan_worker_loop(
         return folder;
     }
 
+    if depth > MAX_INDEX_DEPTH {
+        folder.incomplete = true;
+        shared.skipped_dirs.fetch_add(1, Ordering::Relaxed);
+        record_scan_issue(shared, ScanIssue::Budget, || path.to_path_buf());
+        return folder;
+    }
+
     let mut times = [0; 5];
     let profile = shared.profiling;
+    let mut pinned = None;
     let mut entries = match timed_scan_step(profile, &mut times[SCAN_ENUMERATION], || {
+        #[cfg(windows)]
+        let metadata = {
+            let handle = match parent {
+                Some(parent) => cleanup_fs::open_storage_subdirectory(path, parent)?,
+                None => cleanup_fs::pin_directories(path, true)?
+                    .pop()
+                    .ok_or_else(std::io::Error::last_os_error)?,
+            };
+            let metadata = handle.metadata()?;
+            pinned = Some(handle);
+            metadata
+        };
+        #[cfg(not(windows))]
+        let metadata = {
+            let _ = parent;
+            std::fs::symlink_metadata(path)?
+        };
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if metadata.file_attributes() & (0x1000 | 0x40000 | 0x400000) != 0 {
+                return Err(std::io::Error::other(
+                    "Каталог недоступен без загрузки данных",
+                ));
+            }
+        }
+        if metadata_is_reparse(&metadata) || metadata.is_symlink() || !metadata.is_dir() {
+            return Err(std::io::Error::other("Каталог заменён или перенаправлен"));
+        }
+        folder.modified_ms = metadata.modified().ok().map(unix_ms);
         std::fs::read_dir(path)
     }) {
         Ok(rd) => rd,
         Err(err) => {
             if !token.load(Ordering::Relaxed) {
                 let denied = err.kind() == std::io::ErrorKind::PermissionDenied;
+                folder.incomplete = !denied;
+                folder.empty_status = storage_intelligence::insights::indexed_empty(&folder);
                 shared.skipped_dirs.fetch_add(1, Ordering::Relaxed);
                 record_skipped_sample(shared, path, denied);
+                record_scan_issue(
+                    shared,
+                    if denied {
+                        ScanIssue::Access
+                    } else {
+                        ScanIssue::Read
+                    },
+                    || path.to_path_buf(),
+                );
             }
             return folder;
         }
@@ -3440,13 +4215,29 @@ fn scan_worker_loop(
                     let denied = err.kind() == std::io::ErrorKind::PermissionDenied;
                     shared.skipped_files.fetch_add(1, Ordering::Relaxed);
                     record_skipped_sample(shared, path, denied);
+                    record_scan_issue(
+                        shared,
+                        if denied {
+                            ScanIssue::Access
+                        } else {
+                            ScanIssue::Read
+                        },
+                        || path.to_path_buf(),
+                    );
                 }
+                folder.incomplete = true;
                 continue;
             }
         };
         let name = entry.file_name();
         let name_text = name.to_string_lossy();
+        if !shared.budget.reserve(&name) {
+            folder.incomplete = true;
+            record_scan_issue(shared, ScanIssue::Budget, || path.to_path_buf());
+            break;
+        }
         if skip_scan_name(&name_text) {
+            record_scan_issue(shared, ScanIssue::Policy, || path.join(&name));
             excluded += 1;
             continue;
         }
@@ -3463,11 +4254,37 @@ fn scan_worker_loop(
                         shared.skipped_files.fetch_add(1, Ordering::Relaxed);
                     }
                     record_skipped_sample(shared, &path.join(&name), denied);
+                    record_scan_issue(
+                        shared,
+                        if denied {
+                            ScanIssue::Access
+                        } else {
+                            ScanIssue::Metadata
+                        },
+                        || path.join(&name),
+                    );
                 }
+                folder.incomplete = true;
                 continue;
             }
         };
-        if meta.is_symlink() || metadata_is_reparse(&meta) {
+        #[cfg(windows)]
+        let recall = {
+            use std::os::windows::fs::MetadataExt;
+            meta.file_attributes() & (0x1000 | 0x40000 | 0x400000) != 0
+        };
+        #[cfg(not(windows))]
+        let recall = false;
+        if meta.is_symlink() || metadata_is_reparse(&meta) || recall {
+            record_scan_issue(
+                shared,
+                if recall {
+                    ScanIssue::Cloud
+                } else {
+                    ScanIssue::Reparse
+                },
+                || path.join(&name),
+            );
             excluded += 1;
             continue;
         }
@@ -3476,6 +4293,7 @@ fn scan_worker_loop(
             continue;
         }
         if !meta.is_file() {
+            record_scan_issue(shared, ScanIssue::Policy, || path.join(&name));
             excluded += 1;
             continue;
         }
@@ -3511,6 +4329,7 @@ fn scan_worker_loop(
         files.push(ScannedFile {
             name: name.into_boxed_os_str(),
             bytes: size,
+            modified_ms: meta.modified().ok().map(unix_ms),
         });
     }
 
@@ -3520,6 +4339,7 @@ fn scan_worker_loop(
 
     drop(entries);
     folder.files = files.into_boxed_slice();
+    folder.excluded_children = excluded != 0;
     shared.excluded.fetch_add(excluded, Ordering::Relaxed);
     shared.bytes.fetch_add(direct_bytes, Ordering::Relaxed);
     shared.files.fetch_add(local_files, Ordering::Relaxed);
@@ -3530,7 +4350,8 @@ fn scan_worker_loop(
     }
 
     let scan_child = |sub: PathBuf| {
-        (!token.load(Ordering::Relaxed)).then(|| scan_worker_loop(&sub, depth + 1, shared, token))
+        (!token.load(Ordering::Relaxed))
+            .then(|| scan_worker_loop(&sub, depth + 1, pinned.as_ref(), shared, token))
     };
     let children: Vec<_> = if (depth < 4 && subdirs.len() > 1) || (depth < 12 && subdirs.len() >= 4)
     {
@@ -3550,6 +4371,7 @@ fn scan_worker_loop(
         folder.file_count = folder.file_count.saturating_add(child.file_count);
         folder.folder_count = folder.folder_count.saturating_add(child.folder_count + 1);
     }
+    folder.empty_status = storage_intelligence::insights::indexed_empty(&folder);
     if let Some(start) = tree_start {
         times[SCAN_TREE] += start.elapsed().as_nanos() as u64;
         for (counter, elapsed) in shared.timings_ns.iter().zip(times) {
@@ -3560,197 +4382,308 @@ fn scan_worker_loop(
 }
 
 #[tauri::command]
-fn cancel_storage_scan(state: State<'_, AppState>, scan_id: Option<u64>) -> Result<(), String> {
-    let _ = state.storage_scanner.cancel_scan(scan_id);
+fn cancel_storage_scan(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    core: State<'_, aurora_core::CoreState>,
+    scan_id: Option<u64>,
+) -> Result<(), String> {
+    if let Some(id) = scan_id
+        && !state
+            .storage_scanner
+            .active_scan_snapshot()
+            .is_some_and(|(active, _)| active == id)
+    {
+        return Ok(());
+    }
+    core.0
+        .cancel_kind(CoreKind::StorageScan, &|| {
+            let _ = app.emit("aurora-core:changed", ());
+        })
+        .map_err(|error| error.message)?;
     Ok(())
 }
 
-async fn execute_drive_storage_scan(
+fn execute_drive_storage_scan(
     coordinator: Arc<StorageScanCoordinator>,
     path: String,
     profile: bool,
-) -> Result<ScanResult, String> {
+    job: &CoreTicket,
+) -> Result<CoreDone<ScanResult>, CoreFailure> {
     let start = Instant::now();
+    let started_ms = storage_index::unix_ms(std::time::SystemTime::now());
     let mut normalized = path.trim().to_string();
     if normalized.is_empty() {
-        return Err("Не указан путь для сканирования".to_string());
+        return Err(CoreError::invalid("storage", "Не указан путь для сканирования.").into());
     }
     if normalized.len() == 2 && normalized.ends_with(':') {
         normalized.push('\\');
     }
 
-    let scan_guard = coordinator.begin_scan(normalized.clone());
-
-    tauri::async_runtime::spawn_blocking(move || {
-        let _guard = &scan_guard;
-        let token = &scan_guard.cancel_token;
-
-        let root_path = PathBuf::from(&normalized);
-        if !root_path.exists() {
-            return Err(format!("Указанный путь не существует: {}", normalized));
-        }
-        if let Err(err) = std::fs::read_dir(&root_path) {
-            return Err(format!(
-                "Не удалось открыть каталог {}: {}",
+    let scan_guard = coordinator.begin_scan_with_token(normalized.clone(), job.token());
+    let token = &scan_guard.cancel_token;
+    let root_path = PathBuf::from(&normalized);
+    #[cfg(windows)]
+    let _root_pin = cleanup_fs::pin_directories(&root_path, true).map_err(|err| {
+        CoreFailure::legacy(
+            CoreError::io("storage", &err),
+            format!(
+                "Не удалось безопасно открыть каталог {}: {}",
                 normalized, err
-            ));
-        }
+            ),
+        )
+    })?;
+    std::fs::read_dir(&root_path).map_err(|err| {
+        CoreFailure::legacy(
+            CoreError::io("storage", &err),
+            format!("Не удалось открыть каталог {}: {}", normalized, err),
+        )
+    })?;
+    job.progress("Сканирование файлов", None);
 
-        let shared = ScanShared {
-            folders: AtomicU64::new(0),
-            excluded: AtomicU64::new(0),
-            profiling: profile,
-            timings_ns: std::array::from_fn(|_| AtomicU64::new(0)),
-            files: AtomicU64::new(0),
-            bytes: AtomicU64::new(0),
-            cats: std::array::from_fn(|_| AtomicU64::new(0)),
-            top: Mutex::new(BinaryHeap::new()),
-            top_floor: AtomicU64::new(0),
-            skipped_dirs: AtomicU64::new(0),
-            access_denied_dirs: AtomicU64::new(0),
-            skipped_files: AtomicU64::new(0),
-            skipped_samples: Mutex::new(Vec::new()),
-        };
-        let indexed_root = scan_worker_loop(&root_path, 0, &shared, token);
+    let shared = ScanShared {
+        budget: IndexBudget::default(),
+        folders: AtomicU64::new(0),
+        excluded: AtomicU64::new(0),
+        profiling: profile,
+        timings_ns: std::array::from_fn(|_| AtomicU64::new(0)),
+        files: AtomicU64::new(0),
+        bytes: AtomicU64::new(0),
+        cats: std::array::from_fn(|_| AtomicU64::new(0)),
+        top: Mutex::new(BinaryHeap::new()),
+        top_floor: AtomicU64::new(0),
+        skipped_dirs: AtomicU64::new(0),
+        access_denied_dirs: AtomicU64::new(0),
+        skipped_files: AtomicU64::new(0),
+        skipped_samples: Mutex::new(Vec::new()),
+        issues: std::array::from_fn(|_| AtomicU64::new(0)),
+        issue_samples: std::array::from_fn(|_| Mutex::new(Vec::new())),
+    };
+    let indexed_root = scan_worker_loop(&root_path, 0, None, &shared, token);
 
-        if token.load(Ordering::Relaxed) {
-            return Err("SCAN_CANCELLED".to_string());
-        }
+    if token.load(Ordering::Relaxed) {
+        return Err(CoreFailure::legacy(
+            CoreError::cancelled("storage"),
+            "SCAN_CANCELLED".into(),
+        ));
+    }
 
-        let finalize_start = Instant::now();
-        let total_scanned_bytes = shared.bytes.load(Ordering::Relaxed);
-        let total_files_count = shared.files.load(Ordering::Relaxed);
-        let skipped_dirs_count = shared.skipped_dirs.load(Ordering::Relaxed);
-        let access_denied_count = shared.access_denied_dirs.load(Ordering::Relaxed);
-        let skipped_files_count = shared.skipped_files.load(Ordering::Relaxed);
-        let is_partial =
-            skipped_dirs_count > 0 || access_denied_count > 0 || skipped_files_count > 0;
-        let skipped_samples = shared
-            .skipped_samples
-            .lock()
-            .map(|s| s.clone())
-            .unwrap_or_default();
+    let finalize_start = Instant::now();
+    let total_scanned_bytes = shared.bytes.load(Ordering::Relaxed);
+    let total_files_count = shared.files.load(Ordering::Relaxed);
+    let skipped_dirs_count = shared.skipped_dirs.load(Ordering::Relaxed);
+    let access_denied_count = shared.access_denied_dirs.load(Ordering::Relaxed);
+    let skipped_files_count = shared.skipped_files.load(Ordering::Relaxed);
+    let budget_hit =
+        shared.issues[storage_index::ScanIssue::Budget as usize].load(Ordering::Relaxed) > 0;
+    let is_partial =
+        skipped_dirs_count > 0 || access_denied_count > 0 || skipped_files_count > 0 || budget_hit;
+    let skipped_samples = shared
+        .skipped_samples
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default();
 
-        let top_heap = shared
-            .top
-            .lock()
-            .map(|mut heap| std::mem::take(&mut *heap))
-            .unwrap_or_default();
+    let top_heap = shared
+        .top
+        .lock()
+        .map(|mut heap| std::mem::take(&mut *heap))
+        .unwrap_or_default();
 
-        let mut top_files: Vec<FileEntry> = top_heap
+    let mut top_files: Vec<FileEntry> = top_heap
+        .into_iter()
+        .map(|Reverse((size_bytes, path, name, extension))| {
+            let app_label = content_label(&path);
+            FileEntry {
+                path,
+                name,
+                size_bytes,
+                extension,
+                app_label,
+            }
+        })
+        .collect();
+    top_files.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+
+    let root_name = root_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| normalized.clone());
+
+    let root_node = FolderNode {
+        name: root_name,
+        path: normalized.clone(),
+        size_bytes: total_scanned_bytes,
+        children: Vec::new(),
+    };
+
+    let category_sizes = vec![
+        (
+            "Игры и софт".to_string(),
+            shared.cats[1].load(Ordering::Relaxed),
+        ),
+        ("Видео".to_string(), shared.cats[0].load(Ordering::Relaxed)),
+        (
+            "Архивы и образы".to_string(),
+            shared.cats[2].load(Ordering::Relaxed),
+        ),
+        ("Аудио".to_string(), shared.cats[3].load(Ordering::Relaxed)),
+        (
+            "Документы".to_string(),
+            shared.cats[4].load(Ordering::Relaxed),
+        ),
+        ("Прочее".to_string(), shared.cats[5].load(Ordering::Relaxed)),
+    ];
+
+    let mut result = ScanResult {
+        target_path: normalized,
+        total_scanned_bytes,
+        total_files_count,
+        root_node,
+        top_files,
+        category_sizes,
+        scan_id: scan_guard.scan_id,
+        skipped_dirs_count,
+        access_denied_count,
+        skipped_files_count,
+        is_partial,
+        skipped_samples,
+        total_dirs_count: shared.folders.load(Ordering::Relaxed),
+        excluded_count: shared.excluded.load(Ordering::Relaxed),
+        diagnostics: None,
+    };
+    if profile {
+        let finalize_ms = finalize_start.elapsed().as_secs_f64() * 1000.0;
+        let serialization_start = Instant::now();
+        let json_bytes = serde_json::to_vec(&result)
+            .map_err(|_| {
+                CoreError::new(
+                    "scan_serialization",
+                    CoreCategory::InternalError,
+                    "storage",
+                    "Не удалось сформировать снимок.",
+                )
+            })?
+            .len();
+        let serialization_sample_ms = serialization_start.elapsed().as_secs_f64() * 1000.0;
+        let ms = |index: usize| shared.timings_ns[index].load(Ordering::Relaxed) as f64 / 1e6;
+        result.diagnostics = Some(StorageScanDiagnostics {
+            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+            enumeration_worker_ms: ms(SCAN_ENUMERATION),
+            metadata_worker_ms: ms(SCAN_METADATA),
+            counting_worker_ms: ms(SCAN_COUNT),
+            aggregation_worker_ms: ms(SCAN_AGGREGATION),
+            tree_worker_ms: ms(SCAN_TREE),
+            finalize_ms,
+            serialization_sample_ms,
+            json_bytes,
+        });
+    }
+    job.freeze("Публикация индекса")
+        .map_err(|err| CoreFailure::legacy(err, "SCAN_CANCELLED".into()))?;
+    let coverage = storage_index::Coverage {
+        start_ms: started_ms,
+        end_ms: storage_index::unix_ms(std::time::SystemTime::now()),
+        elapsed_ms: start.elapsed().as_millis() as u64,
+        dirs: result.total_dirs_count,
+        counts: std::array::from_fn(|i| shared.issues[i].load(Ordering::Relaxed)),
+        samples: shared
+            .issue_samples
             .into_iter()
-            .map(|Reverse((size_bytes, path, name, extension))| {
-                let app_label = content_label(&path);
-                FileEntry {
-                    path,
-                    name,
-                    size_bytes,
-                    extension,
-                    app_label,
-                }
+            .zip(storage_index::ScanIssue::ALL)
+            .flat_map(|(sample, reason)| {
+                sample
+                    .into_inner()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(move |path| (path, reason))
             })
-            .collect();
-        top_files.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
-
-        let root_name = root_path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| normalized.clone());
-
-        let root_node = FolderNode {
-            name: root_name,
-            path: normalized.clone(),
-            size_bytes: total_scanned_bytes,
-            children: Vec::new(),
-        };
-
-        let category_sizes = vec![
-            (
-                "Игры и софт".to_string(),
-                shared.cats[1].load(Ordering::Relaxed),
-            ),
-            ("Видео".to_string(), shared.cats[0].load(Ordering::Relaxed)),
-            (
-                "Архивы и образы".to_string(),
-                shared.cats[2].load(Ordering::Relaxed),
-            ),
-            ("Аудио".to_string(), shared.cats[3].load(Ordering::Relaxed)),
-            (
-                "Документы".to_string(),
-                shared.cats[4].load(Ordering::Relaxed),
-            ),
-            ("Прочее".to_string(), shared.cats[5].load(Ordering::Relaxed)),
-        ];
-
-        let mut result = ScanResult {
-            target_path: normalized,
-            total_scanned_bytes,
-            total_files_count,
-            root_node,
-            top_files,
-            category_sizes,
-            scan_id: scan_guard.scan_id,
-            skipped_dirs_count,
-            access_denied_count,
-            skipped_files_count,
-            is_partial,
-            skipped_samples,
-            total_dirs_count: shared.folders.load(Ordering::Relaxed),
-            excluded_count: shared.excluded.load(Ordering::Relaxed),
-            diagnostics: None,
-        };
-        if profile {
-            let finalize_ms = finalize_start.elapsed().as_secs_f64() * 1000.0;
-            let serialization_start = Instant::now();
-            let json_bytes = serde_json::to_vec(&result)
-                .map_err(|err| err.to_string())?
-                .len();
-            let serialization_sample_ms = serialization_start.elapsed().as_secs_f64() * 1000.0;
-            let ms = |index: usize| shared.timings_ns[index].load(Ordering::Relaxed) as f64 / 1e6;
-            result.diagnostics = Some(StorageScanDiagnostics {
-                elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-                enumeration_worker_ms: ms(SCAN_ENUMERATION),
-                metadata_worker_ms: ms(SCAN_METADATA),
-                counting_worker_ms: ms(SCAN_COUNT),
-                aggregation_worker_ms: ms(SCAN_AGGREGATION),
-                tree_worker_ms: ms(SCAN_TREE),
-                finalize_ms,
-                serialization_sample_ms,
-                json_bytes,
-            });
-        }
-        coordinator.store_index(
+            .collect(),
+    };
+    coordinator
+        .store_index(
             scan_guard.scan_id,
             storage_index::StorageIndex {
                 path: root_path,
                 root: indexed_root,
+                is_partial,
+                coverage,
+                largest: Default::default(),
+                page_revision: Default::default(),
+                empty_checks: Default::default(),
             },
-        )?;
-        Ok(result)
-    })
-    .await
-    .map_err(|e| format!("Ошибка выполнения фонового потока сканирования: {}", e))?
+        )
+        .map_err(|message| {
+            let error = if message == "SCAN_CANCELLED" {
+                CoreError::cancelled("storage")
+            } else {
+                CoreError::new(
+                    "index_failed",
+                    CoreCategory::InternalError,
+                    "storage",
+                    "Не удалось сохранить индекс.",
+                )
+            };
+            CoreFailure::legacy(error, message)
+        })?;
+    let errors = skipped_dirs_count.saturating_add(skipped_files_count);
+    let mut done = CoreDone::new(
+        result,
+        CoreOutcome::counts(
+            "Снимок накопителя готов.",
+            total_files_count,
+            errors,
+            Some(total_scanned_bytes),
+        ),
+    );
+    if is_partial {
+        done.warnings.push(
+            if budget_hit {
+                "Достигнут предел индекса. Сводка включает обследованные объекты."
+            } else {
+                "Часть файлов или папок пропущена."
+            }
+            .into(),
+        );
+    }
+    Ok(done)
 }
 
-// Многопоточное сканирование выбранного диска или папки через rayon
 #[tauri::command]
 async fn scan_storage(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
+    core: State<'_, aurora_core::CoreState>,
     path: String,
     profile: Option<bool>,
 ) -> Result<ScanResult, String> {
     let coordinator = Arc::clone(&state.storage_scanner);
-    execute_drive_storage_scan(coordinator, path, profile.unwrap_or(false)).await
+    aurora_core::run(
+        app,
+        core.0.clone(),
+        CoreKind::StorageScan,
+        true,
+        move |job| execute_drive_storage_scan(coordinator, path, profile.unwrap_or(false), job),
+    )
+    .await
+    .map_err(|failure| {
+        if failure.error.category == CoreCategory::Cancelled {
+            "SCAN_CANCELLED".into()
+        } else {
+            failure.old_message()
+        }
+    })
 }
 
 #[tauri::command]
 async fn scan_drive_storage(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
+    core: State<'_, aurora_core::CoreState>,
     path: String,
     profile: Option<bool>,
 ) -> Result<ScanResult, String> {
-    let coordinator = Arc::clone(&state.storage_scanner);
-    execute_drive_storage_scan(coordinator, path, profile.unwrap_or(false)).await
+    scan_storage(app, state, core, path, profile).await
 }
 
 #[tauri::command]
@@ -3793,51 +4726,6 @@ struct ExternalRtt {
     rtt_ms: Option<u32>,
 }
 
-#[derive(Default)]
-struct ExternalPingCache {
-    sample: Option<ExternalRtt>,
-    completed_at: Option<Instant>,
-    pending: bool,
-}
-
-fn probe_external_rtt() -> ExternalRtt {
-    let hosts = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)];
-    let timestamp_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-    for method in ["ICMP", "TCP:53"] {
-        for host in hosts {
-            let before = net_monitor::route_key(host);
-            let rtt = if method == "ICMP" {
-                net_monitor::icmp_ping_ipv4(host, 450)
-            } else {
-                let addr = SocketAddr::new(IpAddr::V4(host), 53);
-                let start = Instant::now();
-                TcpStream::connect_timeout(&addr, Duration::from_millis(450))
-                    .ok()
-                    .map(|_| start.elapsed().as_millis() as u32)
-            };
-            if let Some(rtt_ms) = rtt {
-                return ExternalRtt {
-                    timestamp_ms,
-                    host,
-                    method,
-                    route: net_monitor::confirmed_route(host, before),
-                    rtt_ms: Some(rtt_ms),
-                };
-            }
-        }
-    }
-    ExternalRtt {
-        timestamp_ms,
-        host: hosts[0],
-        method: "",
-        route: None,
-        rtt_ms: None,
-    }
-}
-
 pub(crate) fn compute_throughput_kbps(
     delta_rx_bytes: u64,
     delta_tx_bytes: u64,
@@ -3853,28 +4741,6 @@ pub(crate) fn compute_throughput_kbps(
     )
 }
 
-fn measure_network_ping(state: &AppState) -> Option<ExternalRtt> {
-    let mut guard = state.ping_cache.lock().ok()?;
-    let elapsed = guard.completed_at.map(|last| last.elapsed());
-    if elapsed.is_none_or(|age| age >= Duration::from_millis(2500)) && !guard.pending {
-        guard.pending = true;
-        let cache = Arc::clone(&state.ping_cache);
-        tauri::async_runtime::spawn_blocking(move || {
-            let sample = probe_external_rtt();
-            if let Ok(mut guard) = cache.lock() {
-                guard.sample = Some(sample);
-                guard.completed_at = Some(Instant::now());
-                guard.pending = false;
-            }
-        });
-    }
-    // Do not present a pre-suspend sample as current when the window is restored.
-    guard
-        .sample
-        .clone()
-        .filter(|_| elapsed.is_some_and(|age| age <= Duration::from_secs(8)))
-}
-
 #[tauri::command]
 async fn get_system_metrics(state: State<'_, AppState>) -> Result<SystemMetrics, String> {
     let (cpu_usage, ram_used, ram_total, ram_percentage, swap_used_gb, swap_total_gb) = {
@@ -3886,7 +4752,7 @@ async fn get_system_metrics(state: State<'_, AppState>) -> Result<SystemMetrics,
         sys.refresh_cpu_usage();
         sys.refresh_memory();
 
-        let cpu_usage = sys.global_cpu_usage();
+        let cpu_usage = cpu_load_reading(sys.cpus().len(), sys.global_cpu_usage());
         let ram_used = sys.used_memory() as f32 / 1024.0 / 1024.0 / 1024.0;
         let ram_total = sys.total_memory() as f32 / 1024.0 / 1024.0 / 1024.0;
         let ram_percentage = if ram_total > 0.0 {
@@ -3943,16 +4809,9 @@ async fn get_system_metrics(state: State<'_, AppState>) -> Result<SystemMetrics,
         (0.0, 0.0)
     };
 
-    let net_ping_sample = measure_network_ping(&state);
-    let net_ping_ms = net_ping_sample
-        .as_ref()
-        .and_then(|sample| sample.rtt_ms)
-        .map(|ms| ms.max(1))
-        .unwrap_or(0);
-    let net_ping_method = net_ping_sample
-        .as_ref()
-        .map(|sample| sample.method)
-        .unwrap_or("");
+    let net_ping_sample = None;
+    let net_ping_ms = None;
+    let net_ping_method = "";
     update_tray_ping(&state, net_ping_ms, net_ping_method);
 
     let (mut disk_free_gb, mut disk_total_gb) =
@@ -4046,11 +4905,11 @@ async fn cancel_shutdown(state: State<'_, AppState>) -> Result<(), String> {
         .map_err(|e| format!("Ошибка потока отмены выключения: {e}"))?
 }
 
-// Проверка запуска с правами Администратора (чтение защищённого куста реестра S-1-5-19)
+// Проверка повышения прав по токену текущего процесса.
 pub(crate) fn check_is_elevated_admin() -> bool {
     #[cfg(target_os = "windows")]
     {
-        RegKey::predef(HKEY_USERS).open_subkey("S-1-5-19").is_ok()
+        windows_host::token_is_elevated()
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -4064,41 +4923,38 @@ fn is_elevated_admin() -> bool {
 }
 
 #[tauri::command]
-fn restart_as_admin(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    let exe_path = std::env::current_exe()
-        .map_err(|e| format!("Не удалось определить путь к исполняемому файлу: {}", e))?;
-    let escaped = exe_path.to_string_lossy().replace('\'', "''");
+fn restart_as_admin() -> Result<(), String> {
+    Err("Повышенный запуск AURORA недоступен: для этой поставки не подтверждены подписи и защита каталога приложения и компонентов датчиков.".into())
+}
 
-    let mut cmd = Command::new("powershell");
-    cmd.args([
-        "-NoProfile",
-        "-WindowStyle",
-        "Hidden",
-        "-Command",
-        &format!("Start-Process -FilePath '{}' -Verb RunAs", escaped),
-    ]);
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
-    let status = cmd
-        .status()
-        .map_err(|e| format!("Ошибка вызова UAC PowerShell: {}", e))?;
-
-    if !status.success() {
-        return Err("Запрос на повышение привилегий (UAC) был отклонён".to_string());
+fn allow_hwmon_token(elevation: Result<bool, &'static str>) -> Result<(), &'static str> {
+    match elevation {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(
+            "Служба датчиков запускается только с обычными правами: доверие к повышенному комплекту не подтверждено.",
+        ),
+        Err(error) => Err(error),
     }
+}
 
-    // Останавливаем фоновый sidecar перед выходом текущего процесса
-    if let Ok(mut wd) = state.hwmon_watchdog.lock() {
-        wd.shutdown_requested = true;
-    }
-    terminate_sidecar_child(&state.hw_sidecar_child);
-
-    app.exit(0);
-    Ok(())
+#[cfg(all(test, windows))]
+#[test]
+fn hwmon_denies_elevated_and_unknown_tokens() {
+    assert!(allow_hwmon_token(Ok(false)).is_ok());
+    assert!(allow_hwmon_token(Ok(true)).is_err());
+    assert!(allow_hwmon_token(Err("unknown")).is_err());
+    assert!(restart_as_admin().is_err());
 }
 
 fn cleanup_app_resources(app: &tauri::AppHandle) {
+    if let Some(core) = app.try_state::<aurora_core::CoreState>() {
+        core.0.shutdown();
+    }
+    #[cfg(windows)]
+    if let Ok(mut leases) = PROCESS_SUSPENSIONS.lock() {
+        leases.clear();
+    }
+
     archive::cancel_active_archive();
     if let Some(state) = app.try_state::<AppState>() {
         let _ = state.storage_scanner.cancel_scan(None);
@@ -4120,7 +4976,7 @@ fn app_exit(app: tauri::AppHandle) {
 #[tauri::command]
 fn hide_to_tray(app: tauri::AppHandle) {
     if let Some(hud) = app.get_webview_window("tray_hud") {
-        let _ = hud.hide();
+        let _ = set_tray_hud_visibility(&hud, false);
     }
     if let Some(window) = app.get_webview_window("main") {
         if window.hide().is_ok() {
@@ -4134,8 +4990,26 @@ fn restore_from_tray(app: tauri::AppHandle) {
     reveal_main_window(&app);
 }
 
+#[tauri::command]
+fn hide_tray_hud(app: tauri::AppHandle) -> Result<(), String> {
+    let hud = app
+        .get_webview_window("tray_hud")
+        .ok_or_else(|| "Окно трея недоступно".to_string())?;
+    set_tray_hud_visibility(&hud, false).map_err(|error| error.to_string())
+}
+
+fn set_tray_hud_visibility(hud: &tauri::WebviewWindow, visible: bool) -> tauri::Result<()> {
+    if visible {
+        hud.show()?;
+    } else {
+        hud.hide()?;
+    }
+    let _ = hud.emit_to("tray_hud", "aurora-tray-hud-visibility", visible);
+    Ok(())
+}
+
 fn flush_dns_cache() -> Result<(), String> {
-    let mut cmd = Command::new("ipconfig");
+    let mut cmd = crate::windows_host::system_command("ipconfig");
     cmd.args(["/flushdns"]);
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -4165,86 +5039,238 @@ async fn flush_dns() -> Result<(), String> {
 struct RouteProbe {
     label: String,
     host: String,
-    ping_ms: u32,
-    rtt_range_ms: Option<u32>,
-    method: String,
+    #[serde(flatten)]
+    measurement: RouteMeasurement,
+    observed_at: u64,
 }
 
-fn sample_tcp_route(ip: Ipv4Addr, port: u16) -> (u32, Option<u32>, &'static str) {
-    if let Some(first) = net_monitor::icmp_ping_ipv4(ip, 500) {
-        let mut samples = vec![first.max(1)];
-        for _ in 0..2 {
-            if let Some(ms) = net_monitor::icmp_ping_ipv4(ip, 500) {
-                samples.push(ms.max(1));
+#[derive(Clone, Serialize)]
+struct RouteMeasurement {
+    ping_ms: Option<u32>,
+    rtt_range_ms: Option<u32>,
+    method: &'static str,
+    outcome: &'static str,
+    responses: usize,
+    attempts: usize,
+}
+
+fn sample_route(
+    active: impl Fn() -> bool,
+    mut icmp: impl FnMut() -> Result<u32, &'static str>,
+    mut tcp: impl FnMut() -> Result<u32, &'static str>,
+) -> RouteMeasurement {
+    let mut last = RouteMeasurement {
+        ping_ms: None,
+        rtt_range_ms: None,
+        method: "ICMP",
+        outcome: "unavailable",
+        responses: 0,
+        attempts: 0,
+    };
+    for (method, probe) in [
+        (
+            "ICMP",
+            &mut icmp as &mut dyn FnMut() -> Result<u32, &'static str>,
+        ),
+        (
+            "TCP",
+            &mut tcp as &mut dyn FnMut() -> Result<u32, &'static str>,
+        ),
+    ] {
+        let mut samples = Vec::new();
+        let mut attempts = 0;
+        let mut outcome = "unavailable";
+        while attempts < 3 {
+            if !active() {
+                outcome = "cancelled";
+                break;
+            }
+            attempts += 1;
+            match probe() {
+                Ok(value) => samples.push(value),
+                Err(reason) => {
+                    outcome = reason;
+                    if method == "ICMP" && samples.is_empty() {
+                        break;
+                    }
+                }
             }
         }
-        let fastest = *samples.iter().min().unwrap_or(&0);
-        let slowest = *samples.iter().max().unwrap_or(&0);
-        return (
-            fastest,
-            (samples.len() >= 2).then(|| slowest.saturating_sub(fastest)),
-            "ICMP",
-        );
-    }
-
-    let addr = SocketAddr::new(IpAddr::V4(ip), port);
-    let mut samples = Vec::new();
-    for _ in 0..3 {
-        let started = Instant::now();
-        if TcpStream::connect_timeout(&addr, Duration::from_millis(700)).is_ok() {
-            samples.push(started.elapsed().as_millis().max(1) as u32);
+        let fastest = samples.iter().copied().min();
+        last = RouteMeasurement {
+            ping_ms: fastest,
+            rtt_range_ms: fastest
+                .zip(samples.iter().copied().max())
+                .filter(|_| samples.len() > 1)
+                .map(|(min, max)| max - min),
+            method,
+            responses: samples.len(),
+            attempts,
+            outcome: if outcome == "cancelled" {
+                outcome
+            } else if samples.len() == 3 {
+                "reply"
+            } else if !samples.is_empty() {
+                "partial"
+            } else {
+                outcome
+            },
+        };
+        if last.ping_ms.is_some() || last.outcome == "cancelled" {
+            break;
         }
     }
-    if samples.is_empty() {
-        return (0, None, "");
-    }
-    let fastest = *samples.iter().min().unwrap_or(&0);
-    let slowest = *samples.iter().max().unwrap_or(&0);
-    (
-        fastest,
-        (samples.len() >= 2).then(|| slowest.saturating_sub(fastest)),
-        "TCP",
+    last
+}
+
+fn measure_route(ip: Ipv4Addr, port: u16, active: impl Fn() -> bool) -> RouteMeasurement {
+    let addr = SocketAddr::new(IpAddr::V4(ip), port);
+    sample_route(
+        active,
+        || net_monitor::diagnostic_ping(addr, 500),
+        || {
+            let started = Instant::now();
+            TcpStream::connect_timeout(&addr, Duration::from_millis(700))
+                .map(|_| started.elapsed().as_millis() as u32)
+                .map_err(|error| match error.kind() {
+                    std::io::ErrorKind::TimedOut => "timeout",
+                    std::io::ErrorKind::ConnectionRefused => "connection_refused",
+                    _ => "connection_error",
+                })
+        },
     )
 }
 
+#[derive(Default)]
+struct RouteProbeGate {
+    epoch: u64,
+    enabled: bool,
+    pending: bool,
+    last_started: Option<Instant>,
+}
+impl RouteProbeGate {
+    fn request(&mut self, enable: bool, now: Instant) -> Option<u64> {
+        if !enable {
+            self.enabled = false;
+            self.epoch = self.epoch.wrapping_add(1);
+            return None;
+        }
+        self.enabled = true;
+        if self.pending
+            || self
+                .last_started
+                .is_some_and(|last| now.saturating_duration_since(last) < Duration::from_secs(5))
+        {
+            return None;
+        }
+        self.pending = true;
+        self.last_started = Some(now);
+        Some(self.epoch)
+    }
+}
+
+static ROUTE_PROBE: std::sync::LazyLock<Mutex<RouteProbeGate>> =
+    std::sync::LazyLock::new(|| Mutex::new(RouteProbeGate::default()));
+
+fn route_probe_active(epoch: u64) -> bool {
+    ROUTE_PROBE
+        .lock()
+        .is_ok_and(|state| state.enabled && state.epoch == epoch)
+}
+
 #[tauri::command]
-async fn probe_game_routes() -> Result<Vec<RouteProbe>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+async fn probe_game_routes(enable: bool) -> Result<Option<Vec<RouteProbe>>, String> {
+    let epoch = ROUTE_PROBE
+        .lock()
+        .map_err(|_| "Проба маршрутов недоступна")?
+        .request(enable, Instant::now());
+    let Some(epoch) = epoch else {
+        return Ok(None);
+    };
+    let result = tauri::async_runtime::spawn_blocking(move || {
         let targets = [
             ("DNS / Магистраль", Ipv4Addr::new(1, 1, 1, 1), 53u16),
             ("СНГ / Москва", Ipv4Addr::new(162, 159, 135, 234), 443u16),
             ("Европа / Cloudflare", Ipv4Addr::new(1, 0, 0, 1), 53u16),
         ];
-        std::thread::scope(|scope| {
-            let mut handles = Vec::new();
-            for (label, ip, port) in targets {
-                handles.push(scope.spawn(move || {
-                    let (ping_ms, rtt_range_ms, method) = sample_tcp_route(ip, port);
-                    RouteProbe {
-                        label: label.to_string(),
-                        host: ip.to_string(),
-                        ping_ms,
-                        rtt_range_ms,
-                        method: method.to_string(),
-                    }
-                }));
+        let mut measured = Vec::new();
+        for (label, ip, port) in targets {
+            if !route_probe_active(epoch) {
+                break;
             }
-            handles
-                .into_iter()
-                .map(|handle| {
-                    handle.join().unwrap_or(RouteProbe {
-                        label: String::new(),
-                        host: String::new(),
-                        ping_ms: 0,
-                        rtt_range_ms: None,
-                        method: String::new(),
-                    })
-                })
-                .collect()
-        })
+            let measurement = measure_route(ip, port, || route_probe_active(epoch));
+            measured.push(RouteProbe {
+                label: label.into(),
+                host: ip.to_string(),
+                measurement,
+                observed_at: aurora_core::contracts::now(),
+            });
+        }
+        measured
     })
-    .await
-    .map_err(|e| format!("Ошибка потока проверки маршрутов: {e}"))
+    .await;
+    let mut state = ROUTE_PROBE
+        .lock()
+        .map_err(|_| "Проба маршрутов недоступна")?;
+    state.pending = false;
+    let still_enabled = state.enabled && state.epoch == epoch;
+    result
+        .map(|rows| still_enabled.then_some(rows))
+        .map_err(|err| format!("Проверка маршрутов не завершена: {err}"))
+}
+
+#[test]
+fn route_sampling_preserves_zero_and_keeps_failed_methods_separate() {
+    let mut icmp = [Ok(0), Err("timeout"), Ok(4)].into_iter();
+    let good = sample_route(
+        || true,
+        || icmp.next().unwrap(),
+        || panic!("ICMP already replied"),
+    );
+    assert_eq!(
+        (
+            good.ping_ms,
+            good.rtt_range_ms,
+            good.attempts,
+            good.responses,
+            good.method,
+            good.outcome
+        ),
+        (Some(0), Some(4), 3, 2, "ICMP", "partial")
+    );
+    let failed = sample_route(|| true, || Err("unavailable"), || Err("connection_refused"));
+    assert_eq!(
+        (failed.ping_ms, failed.outcome, failed.responses),
+        (None, "connection_refused", 0)
+    );
+    let cancelled = sample_route(|| false, || panic!(), || panic!());
+    assert_eq!(
+        (cancelled.ping_ms, cancelled.outcome, cancelled.attempts),
+        (None, "cancelled", 0)
+    );
+}
+
+#[test]
+fn route_probe_consent_and_rate_limit_gate_mock_transport() {
+    let now = Instant::now();
+    let mut gate = RouteProbeGate::default();
+    let mut calls = 0;
+    assert!(!gate.enabled);
+    if gate.request(false, now).is_some() {
+        calls += 1;
+    }
+    assert_eq!(calls, 0);
+    let first = gate.request(true, now).unwrap();
+    calls += 1;
+    assert!(gate.request(true, now).is_none());
+    assert!(gate.request(false, now).is_none());
+    assert!(!gate.enabled && first != gate.epoch);
+    gate.pending = false;
+    assert!(gate.request(true, now + Duration::from_secs(4)).is_none());
+    if gate.request(true, now + Duration::from_secs(5)).is_some() {
+        calls += 1;
+    }
+    assert_eq!(calls, 2);
 }
 
 #[derive(Serialize, Clone)]
@@ -4335,7 +5361,7 @@ Get-PhysicalDisk | ForEach-Object {
 }
 ConvertTo-Json -InputObject @($rows.ToArray()) -Compress
 "#;
-    let mut cmd = Command::new("powershell.exe");
+    let mut cmd = crate::windows_host::system_command("powershell.exe");
     cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -4520,7 +5546,7 @@ fn ping_once(host: &str) -> Option<u32> {
     if let Ok(ip) = host.parse::<Ipv4Addr>() {
         return net_monitor::icmp_ping_ipv4(ip, 1000).map(|ms| ms.max(1));
     }
-    let mut cmd = Command::new("ping");
+    let mut cmd = crate::windows_host::system_command("ping");
     cmd.args(["-4", "-n", "1", "-w", "1000", host]);
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -4652,7 +5678,7 @@ pub(crate) fn query_dns_udp_ms(addr: SocketAddr, domain: &str, timeout: Duration
 }
 
 fn time_dns_nslookup(server: Option<&str>) -> Option<u32> {
-    let mut cmd = Command::new("nslookup");
+    let mut cmd = crate::windows_host::system_command("nslookup");
     cmd.arg("-timeout=2").arg("google.com");
     if let Some(server) = server {
         cmd.arg(server);
@@ -4777,14 +5803,14 @@ async fn set_ethernet_tuned(state: State<'_, AppState>, enabled: bool) -> Result
         .map_err(|e| format!("Ошибка потока переключения адаптера: {e}"))?
 }
 
-fn update_tray_ping(state: &AppState, ping_ms: u32, method: &str) {
+fn update_tray_ping(state: &AppState, ping_ms: Option<u32>, method: &str) {
     let Ok(guard) = state.tray_ping_item.lock() else {
         return;
     };
     let Some(item) = guard.as_ref() else {
         return;
     };
-    let label = if ping_ms > 0 {
+    let label = if let Some(ping_ms) = ping_ms {
         if method.is_empty() {
             format!("Ping: {ping_ms} ms")
         } else {
@@ -4801,7 +5827,7 @@ fn reveal_main_window(app: &tauri::AppHandle) {
         .0
         .store(false, Ordering::Relaxed);
     if let Some(hud) = app.get_webview_window("tray_hud") {
-        let _ = hud.hide();
+        let _ = set_tray_hud_visibility(&hud, false);
     }
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
@@ -4827,7 +5853,7 @@ fn toggle_tray_hud(app: &tauri::AppHandle, icon_x: f64, icon_y: f64) {
         return;
     };
     if window.is_visible().unwrap_or(false) {
-        let _ = window.hide();
+        let _ = set_tray_hud_visibility(&window, false);
         return;
     }
     let scale = window.scale_factor().unwrap_or(1.0);
@@ -4836,467 +5862,24 @@ fn toggle_tray_hud(app: &tauri::AppHandle, icon_x: f64, icon_y: f64) {
     let x = (icon_x - width + 20.0).max(8.0) as i32;
     let y = (icon_y - height - 10.0).max(8.0) as i32;
     let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition { x, y }));
-    let _ = window.show();
-    let _ = window.set_focus();
-}
-
-// Описание цели очистки для модуля Cleanup Center
-struct CleanupTargetSpec {
-    id: &'static str,
-    name: &'static str,
-    description: &'static str,
-    paths_hint: &'static str,
-    requires_admin: bool,
-    dirs: Vec<PathBuf>,
-}
-
-fn build_cleanup_specs() -> Vec<CleanupTargetSpec> {
-    let local_app_data = std::env::var("LOCALAPPDATA").unwrap_or_default();
-    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
-
-    // 1. Временные файлы пользователя (%TEMP%)
-    let user_temp_dir = std::env::temp_dir();
-
-    // 2. Системный Temp (C:\Windows\Temp)
-    let sys_temp_dir = PathBuf::from(&sys_root).join("Temp");
-
-    // 3. Кэш миниатюр Проводника (thumbcache_*.db)
-    let explorer_dir = if !local_app_data.is_empty() {
-        vec![PathBuf::from(&local_app_data).join(r"Microsoft\Windows\Explorer")]
-    } else {
-        Vec::new()
-    };
-
-    // 4. Кэш шейдеров DirectX и видеокарт (DirectX / NVIDIA / AMD)
-    let mut shader_dirs = Vec::new();
-    if !local_app_data.is_empty() {
-        let base = PathBuf::from(&local_app_data);
-        shader_dirs.push(base.join("D3DSCache"));
-        shader_dirs.push(base.join(r"NVIDIA\DXCache"));
-        shader_dirs.push(base.join(r"NVIDIA\GLCache"));
-        shader_dirs.push(base.join(r"AMD\DxCache"));
-        shader_dirs.push(base.join(r"AMD\DxcCache"));
-        shader_dirs.push(base.join(r"AMD\GLCache"));
+    if set_tray_hud_visibility(&window, true).is_ok() {
+        let _ = window.set_focus();
     }
-
-    // 5. Корзина Windows ($Recycle.Bin на всех локальных дисках)
-    let disks = Disks::new_with_refreshed_list();
-    let mut recycle_dirs = Vec::new();
-    let mut seen_mounts = HashSet::new();
-    for d in disks.iter() {
-        let mount = d.mount_point().to_path_buf();
-        if seen_mounts.insert(mount.clone()) {
-            recycle_dirs.push(mount.join("$Recycle.Bin"));
-        }
-    }
-    if recycle_dirs.is_empty() {
-        recycle_dirs.push(PathBuf::from(r"C:\$Recycle.Bin"));
-    }
-
-    // 6. Системные дампы памяти и крэш-логи (CrashDumps, Minidump, WER)
-    let mut dump_dirs = Vec::new();
-    if !local_app_data.is_empty() {
-        let base = PathBuf::from(&local_app_data);
-        dump_dirs.push(base.join("CrashDumps"));
-        dump_dirs.push(base.join(r"Microsoft\Windows\WER\ReportArchive"));
-        dump_dirs.push(base.join(r"Microsoft\Windows\WER\ReportQueue"));
-    }
-    dump_dirs.push(PathBuf::from(&sys_root).join("Minidump"));
-    dump_dirs.push(PathBuf::from(&sys_root).join("LiveKernelReports"));
-
-    let mut browser_dirs = Vec::new();
-    if !local_app_data.is_empty() {
-        let base = PathBuf::from(&local_app_data);
-        push_chromium_caches(&mut browser_dirs, base.join(r"Google\Chrome\User Data"));
-        push_chromium_caches(&mut browser_dirs, base.join(r"Microsoft\Edge\User Data"));
-        push_chromium_caches(
-            &mut browser_dirs,
-            base.join(r"Yandex\YandexBrowser\User Data"),
-        );
-    }
-
-    let mut discord_dirs = Vec::new();
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        let discord = PathBuf::from(appdata).join("discord");
-        for leaf in ["Cache", "Code Cache", "GPUCache"] {
-            let dir = discord.join(leaf);
-            if dir.is_dir() {
-                discord_dirs.push(dir);
-            }
-        }
-    }
-
-    vec![
-        CleanupTargetSpec {
-            id: "user_temp",
-            name: "Временные файлы пользователя (%TEMP%)",
-            description: "Временные кэши запущенных приложений, инсталляторов и распакованных пакетов текущего профиля",
-            paths_hint: "%LOCALAPPDATA%\\Temp",
-            requires_admin: false,
-            dirs: vec![user_temp_dir],
-        },
-        CleanupTargetSpec {
-            id: "system_temp",
-            name: "Системный Temp (Windows\\Temp)",
-            description: "Временные файлы системных служб Windows и фоновых установщиков ОС",
-            paths_hint: "C:\\Windows\\Temp",
-            requires_admin: true,
-            dirs: vec![sys_temp_dir],
-        },
-        CleanupTargetSpec {
-            id: "thumbnails",
-            name: "Кэш миниатюр Проводника (Thumbnails)",
-            description: "Базы предпросмотра изображений и эскизов папок Проводника Windows (thumbcache_*.db)",
-            paths_hint: "%LOCALAPPDATA%\\Microsoft\\Windows\\Explorer\\thumbcache_*.db",
-            requires_admin: false,
-            dirs: explorer_dir,
-        },
-        CleanupTargetSpec {
-            id: "shader_cache",
-            name: "Кэш шейдеров DirectX / NVIDIA / AMD",
-            description: "Скомпилированные шейдеры игр и графических API (пересоздаются автоматически при запуске)",
-            paths_hint: "D3DSCache • NVIDIA\\DXCache • AMD\\DxCache",
-            requires_admin: false,
-            dirs: shader_dirs,
-        },
-        CleanupTargetSpec {
-            id: "recycle_bin",
-            name: "Корзина Windows ($Recycle.Bin)",
-            description: "Удалённые пользователем файлы во всех разделах накопителей, ожидающие полной очистки",
-            paths_hint: "All Drives:\\$Recycle.Bin",
-            requires_admin: false,
-            dirs: recycle_dirs,
-        },
-        CleanupTargetSpec {
-            id: "crash_dumps",
-            name: "Системные дампы памяти и отчёты сбоев (*.dmp)",
-            description: "Аварийные дампы процессов (CrashDumps), отчёты Windows Error Reporting и минидампы ядра",
-            paths_hint: "%LOCALAPPDATA%\\CrashDumps • C:\\Windows\\Minidump • WER",
-            requires_admin: false,
-            dirs: dump_dirs,
-        },
-        CleanupTargetSpec {
-            id: "browser_cache",
-            name: "Кэш браузеров (Chrome, Edge, Yandex)",
-            description: "Временный кэш картинок, стилей и скриптов. Сессии и пароли сохраняются.",
-            paths_hint: "Cache • Code Cache • GPUCache",
-            requires_admin: false,
-            dirs: browser_dirs,
-        },
-        CleanupTargetSpec {
-            id: "windows_update",
-            name: "Загрузки Windows Update",
-            description: "Установочные пакеты уже применённых обновлений операционной системы.",
-            paths_hint: "%SystemRoot%\\SoftwareDistribution\\Download",
-            requires_admin: true,
-            dirs: vec![PathBuf::from(&sys_root).join(r"SoftwareDistribution\Download")],
-        },
-        CleanupTargetSpec {
-            id: "discord_cache",
-            name: "Кэш Discord и мессенджеров",
-            description: "Кэшированные превью медиафайлов и голосовых сообщений.",
-            paths_hint: "%APPDATA%\\discord\\Cache • Code Cache • GPUCache",
-            requires_admin: false,
-            dirs: discord_dirs,
-        },
-    ]
-}
-
-fn push_chromium_caches(dirs: &mut Vec<PathBuf>, user_data: PathBuf) {
-    let Ok(entries) = std::fs::read_dir(&user_data) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if !entry.path().is_dir() {
-            continue;
-        }
-        let profile_name = entry.file_name().to_string_lossy().to_lowercase();
-        if profile_name != "default" && !profile_name.starts_with("profile ") {
-            continue;
-        }
-        for leaf in ["Cache", "Code Cache", "GPUCache"] {
-            let dir = entry.path().join(leaf);
-            if dir.is_dir() {
-                dirs.push(dir);
-            }
-        }
-    }
-}
-
-fn is_cache_only_dir(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .map(|name| {
-            let low = name.to_lowercase();
-            low == "cache" || low == "code cache" || low == "gpucache"
-        })
-        .unwrap_or(false)
-}
-
-fn is_protected_browser_entry(path: &Path) -> bool {
-    path.components().any(|component| {
-        let std::path::Component::Normal(name) = component else {
-            return false;
-        };
-        matches!(
-            name.to_string_lossy().to_lowercase().as_str(),
-            "cookies"
-                | "cookies-journal"
-                | "history"
-                | "history-journal"
-                | "login data"
-                | "login data-journal"
-                | "web data"
-                | "web data-journal"
-                | "bookmarks"
-                | "bookmarks.bak"
-                | "preferences"
-                | "secure preferences"
-                | "sessions"
-                | "indexeddb"
-                | "local storage"
-                | "session storage"
-                | "extension cookies"
-        )
-    })
-}
-
-// Проверка, подлежит ли конкретный файл учёту и удалению в рамках категории
-fn is_cleanup_file_eligible(category_id: &str, file_path: &Path) -> bool {
-    let Some(file_name_os) = file_path.file_name() else {
-        return false;
-    };
-    let file_name = file_name_os.to_string_lossy().to_lowercase();
-
-    match category_id {
-        "thumbnails" => file_name.starts_with("thumbcache_") && file_name.ends_with(".db"),
-        "recycle_bin" => file_name != "desktop.ini",
-        _ => true,
-    }
-}
-
-// Безопасный рекурсивный подсчёт размера и количества файлов в категории (без перехода по симлинкам)
-fn scan_category_dir_recursive(
-    category_id: &str,
-    dir: &Path,
-    size_acc: &mut u64,
-    count_acc: &mut u64,
-) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-
-    for entry_res in entries {
-        let Ok(entry) = entry_res else {
-            continue;
-        };
-        let path = entry.path();
-        if matches!(category_id, "browser_cache" | "discord_cache")
-            && is_protected_browser_entry(&path)
-        {
-            continue;
-        }
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-
-        if meta.is_dir() {
-            if category_id != "thumbnails" {
-                scan_category_dir_recursive(category_id, &path, size_acc, count_acc);
-            }
-        } else if meta.is_file() && is_cleanup_file_eligible(category_id, &path) {
-            *size_acc = size_acc.saturating_add(meta.len());
-            *count_acc = count_acc.saturating_add(1);
-        }
-    }
-}
-
-// Безопасное рекурсивное удаление файлов с пропуском заблокированных системой (EBUSY / PermissionDenied)
-fn clean_category_dir_recursive(
-    category_id: &str,
-    dir: &Path,
-    is_root: bool,
-    deleted_acc: &mut u64,
-    skipped_acc: &mut u64,
-    freed_acc: &mut u64,
-) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-
-    for entry_res in entries {
-        let Ok(entry) = entry_res else {
-            continue;
-        };
-        let path = entry.path();
-        if matches!(category_id, "browser_cache" | "discord_cache")
-            && is_protected_browser_entry(&path)
-        {
-            continue;
-        }
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-
-        if meta.is_dir() {
-            if category_id != "thumbnails" {
-                clean_category_dir_recursive(
-                    category_id,
-                    &path,
-                    false,
-                    deleted_acc,
-                    skipped_acc,
-                    freed_acc,
-                );
-                // В $Recycle.Bin сохраняем корневые SID-папки пользователя, удаляя только вложенные подпапки
-                let is_recycle_sid_dir = is_root && category_id == "recycle_bin";
-                if !is_recycle_sid_dir {
-                    let _ = std::fs::remove_dir(&path);
-                }
-            }
-        } else if meta.is_file() && is_cleanup_file_eligible(category_id, &path) {
-            let file_len = meta.len();
-            // Снимаем атрибут Read-Only перед удалением, если он установлен на старом кэше
-            if meta.permissions().readonly() {
-                let mut perms = meta.permissions();
-                perms.set_readonly(false);
-                let _ = std::fs::set_permissions(&path, perms);
-            }
-
-            match std::fs::remove_file(&path) {
-                Ok(()) => {
-                    *deleted_acc = deleted_acc.saturating_add(1);
-                    *freed_acc = freed_acc.saturating_add(file_len);
-                }
-                Err(_) => {
-                    // Файл занят процессом (EBUSY / Sharing Violation) или защищён — безопасно пропускаем
-                    *skipped_acc = skipped_acc.saturating_add(1);
-                }
-            }
-        }
-    }
-}
-
-#[tauri::command]
-async fn scan_cleanup_targets() -> Result<Vec<CleanupCategory>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let specs = build_cleanup_specs();
-        let mut results = Vec::with_capacity(specs.len());
-
-        for spec in specs {
-            let mut total_size: u64 = 0;
-            let mut total_files: u64 = 0;
-
-            for dir in &spec.dirs {
-                if matches!(spec.id, "browser_cache" | "discord_cache") && !is_cache_only_dir(dir) {
-                    continue;
-                }
-                if dir.exists() {
-                    scan_category_dir_recursive(spec.id, dir, &mut total_size, &mut total_files);
-                }
-            }
-
-            results.push(CleanupCategory {
-                id: spec.id.to_string(),
-                name: spec.name.to_string(),
-                description: spec.description.to_string(),
-                paths_hint: spec.paths_hint.to_string(),
-                size_bytes: total_size,
-                files_count: total_files,
-                requires_admin: spec.requires_admin,
-            });
-        }
-
-        Ok(results)
-    })
-    .await
-    .map_err(|e| format!("Ошибка потока анализа очистки: {}", e))?
-}
-
-#[tauri::command]
-async fn execute_cleanup(category_ids: Vec<String>) -> Result<CleanupReport, String> {
-    if category_ids.is_empty() {
-        return Err("Не выбрано ни одной категории для очистки".to_string());
-    }
-
-    tauri::async_runtime::spawn_blocking(move || {
-        let selected_set: HashSet<String> = category_ids.into_iter().collect();
-        let specs = build_cleanup_specs();
-
-        let mut total_deleted: u64 = 0;
-        let mut total_skipped: u64 = 0;
-        let mut total_freed: u64 = 0;
-        let mut category_reports = Vec::new();
-
-        for spec in specs {
-            if !selected_set.contains(spec.id) {
-                continue;
-            }
-
-            let mut cat_deleted: u64 = 0;
-            let mut cat_skipped: u64 = 0;
-            let mut cat_freed: u64 = 0;
-
-            for dir in &spec.dirs {
-                if matches!(spec.id, "browser_cache" | "discord_cache") && !is_cache_only_dir(dir) {
-                    continue;
-                }
-                if dir.exists() {
-                    clean_category_dir_recursive(
-                        spec.id,
-                        dir,
-                        true,
-                        &mut cat_deleted,
-                        &mut cat_skipped,
-                        &mut cat_freed,
-                    );
-                }
-            }
-
-            total_deleted = total_deleted.saturating_add(cat_deleted);
-            total_skipped = total_skipped.saturating_add(cat_skipped);
-            total_freed = total_freed.saturating_add(cat_freed);
-
-            category_reports.push(CleanupCategoryReport {
-                id: spec.id.to_string(),
-                name: spec.name.to_string(),
-                deleted_files: cat_deleted,
-                skipped_files: cat_skipped,
-                freed_bytes: cat_freed,
-            });
-        }
-
-        Ok(CleanupReport {
-            deleted_files_count: total_deleted,
-            skipped_files_count: total_skipped,
-            freed_bytes: total_freed,
-            categories: category_reports,
-        })
-    })
-    .await
-    .map_err(|e| format!("Ошибка потока очистки диска: {}", e))
-    .and_then(|report| {
-        if let Ok(done) = &report {
-            settings::record_cleanup(done.freed_bytes);
-        }
-        report
-    })
 }
 
 // ===================== Process Explorer =====================
 
 #[derive(Default)]
 struct ProcessNativeCounters {
-    threads: u32,
-    handles: u32,
+    threads: Option<u32>,
+    handles: Option<u32>,
+    memory: Option<(u64, u64)>,
+    history_threads: Option<u32>,
+    exit_at: Option<u64>,
+    #[cfg(windows)]
+    creation: Option<win_process_ffi::FILETIME>,
+    #[cfg(windows)]
+    execution_ticks: Option<u64>,
     io: Option<Result<process_io::Observation, process_io::Failure>>,
 }
 
@@ -5304,7 +5887,7 @@ struct ProcessNativeCounters {
 mod win_proc_counters {
     use super::ProcessNativeCounters;
     use super::process_io::{Failure, Observation};
-    use super::win_process_ffi::{FILETIME, GetLastError, GetProcessTimes, filetime_to_unix_secs};
+    use super::win_process_ffi::{FILETIME, GetLastError, filetime_ticks, filetime_to_unix_secs};
     use std::collections::HashMap;
     use std::ffi::c_void;
 
@@ -5338,8 +5921,30 @@ mod win_proc_counters {
         other_bytes: u64,
     }
 
+    #[repr(C)]
+    #[derive(Default)]
+    struct MemoryCounters {
+        size: u32,
+        page_faults: u32,
+        peak_working_set: usize,
+        working_set: usize,
+        peak_paged_pool: usize,
+        paged_pool: usize,
+        peak_non_paged_pool: usize,
+        non_paged_pool: usize,
+        pagefile: usize,
+        peak_pagefile: usize,
+        private_usage: usize,
+    }
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        fn K32GetProcessMemoryInfo(
+            process: *mut c_void,
+            counters: *mut MemoryCounters,
+            size: u32,
+        ) -> i32;
+        fn GetSystemTimePreciseAsFileTime(time: *mut FILETIME);
         fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> isize;
         fn Process32FirstW(h_snapshot: isize, lppe: *mut PROCESSENTRY32W) -> i32;
         fn Process32NextW(h_snapshot: isize, lppe: *mut PROCESSENTRY32W) -> i32;
@@ -5349,32 +5954,39 @@ mod win_proc_counters {
         fn CloseHandle(handle: *mut c_void) -> i32;
     }
 
-    fn read_io(handle: *mut c_void) -> Result<Observation, Failure> {
+    fn read_io(
+        handle: *mut c_void,
+        creation: std::io::Result<FILETIME>,
+    ) -> Result<Observation, Failure> {
+        let creation =
+            creation.map_err(|err| Failure::windows(err.raw_os_error().unwrap_or(31) as u32))?;
         let mut counts = IoCounters::default();
-        let (mut creation, mut exit, mut kernel, mut user) = (
-            FILETIME::default(),
-            FILETIME::default(),
-            FILETIME::default(),
-            FILETIME::default(),
-        );
         unsafe {
-            if GetProcessIoCounters(handle, &mut counts) == 0
-                || GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) == 0
-            {
+            if GetProcessIoCounters(handle, &mut counts) == 0 {
                 return Err(Failure::windows(GetLastError()));
             }
         }
         Ok(Observation {
             started: filetime_to_unix_secs(creation),
-            creation_ticks: (u64::from(creation.dwHighDateTime) << 32)
-                | u64::from(creation.dwLowDateTime),
+            creation_ticks: filetime_ticks(creation),
             read_bytes: counts.read_bytes,
             written_bytes: counts.write_bytes,
         })
     }
 
-    pub(super) fn collect(pids: &[u32], with_io: bool) -> HashMap<u32, ProcessNativeCounters> {
+    pub(super) fn time_ticks() -> u64 {
+        let mut time = FILETIME::default();
+        unsafe { GetSystemTimePreciseAsFileTime(&mut time) };
+        filetime_ticks(time)
+    }
+
+    pub(super) fn collect(
+        pids: &[u32],
+        with_io: bool,
+        history_cutoff: u64,
+    ) -> HashMap<u32, ProcessNativeCounters> {
         let mut threads_by_pid: HashMap<u32, u32> = HashMap::with_capacity(pids.len());
+        let threads_at = time_ticks();
         unsafe {
             let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if snap != 0 && snap != INVALID_HANDLE_VALUE {
@@ -5395,16 +6007,44 @@ mod win_proc_counters {
         let mut out = HashMap::with_capacity(pids.len());
         for &pid in pids {
             let mut values = ProcessNativeCounters {
-                threads: threads_by_pid.get(&pid).copied().unwrap_or(0),
+                threads: threads_by_pid.get(&pid).copied(),
                 ..Default::default()
             };
             if pid > 4 {
                 unsafe {
                     let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
                     if !h.is_null() {
-                        let _ = GetProcessHandleCount(h, &mut values.handles);
+                        let mut count = 0;
+                        if GetProcessHandleCount(h, &mut count) != 0 {
+                            values.handles = Some(count);
+                        }
+                        let times = super::win_process_ffi::query_handle_observation(h);
+                        if let Ok((creation, execution, exit_at)) = &times {
+                            values.creation = Some(*creation);
+                            values.execution_ticks = Some(*execution);
+                            if filetime_ticks(*creation) <= history_cutoff {
+                                let size = std::mem::size_of::<MemoryCounters>() as u32;
+                                let mut memory = MemoryCounters {
+                                    size,
+                                    ..Default::default()
+                                };
+                                if K32GetProcessMemoryInfo(h, &mut memory, size) != 0 {
+                                    values.memory = Some((
+                                        memory.working_set as u64,
+                                        memory.private_usage as u64,
+                                    ));
+                                }
+                                values.history_threads = if filetime_ticks(*creation) <= threads_at
+                                {
+                                    values.threads
+                                } else {
+                                    None
+                                };
+                                values.exit_at = *exit_at;
+                            }
+                        }
                         if with_io {
-                            values.io = Some(read_io(h));
+                            values.io = Some(read_io(h, times.map(|(creation, _, _)| creation)));
                         }
                         CloseHandle(h);
                     } else if with_io {
@@ -5422,7 +6062,14 @@ mod win_proc_counters {
 mod win_proc_counters {
     use super::ProcessNativeCounters;
     use std::collections::HashMap;
-    pub(super) fn collect(_pids: &[u32], _with_io: bool) -> HashMap<u32, ProcessNativeCounters> {
+    pub(super) fn time_ticks() -> u64 {
+        0
+    }
+    pub(super) fn collect(
+        _pids: &[u32],
+        _with_io: bool,
+        _history_cutoff: u64,
+    ) -> HashMap<u32, ProcessNativeCounters> {
         HashMap::new()
     }
 }
@@ -5563,100 +6210,166 @@ fn compute_process_tree_counts(
 }
 
 #[tauri::command]
-async fn get_process_list(state: State<'_, AppState>) -> Result<Vec<ProcessItem>, String> {
-    let io_sample = Arc::clone(&state.process_io_sample);
-    let sys_arc = Arc::clone(&state.sys);
-    let pid_cache_arc = Arc::clone(&state.pid_cache);
-    let icon_cache_arc = Arc::clone(&state.icon_cache);
-
+async fn get_process_list(
+    app: tauri::AppHandle,
+    force: Option<bool>,
+) -> Result<Vec<ProcessItem>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let mut list: Vec<ProcessItem> = {
-            let mut sys = sys_arc
-                .lock()
-                .map_err(|_| "Системный монитор заблокирован".to_string())?;
-
-            sys.refresh_processes_specifics(
-                sysinfo::ProcessesToUpdate::All,
-                true,
-                sysinfo::ProcessRefreshKind::nothing()
-                    .with_memory()
-                    .with_cpu()
-                    .with_exe(sysinfo::UpdateKind::OnlyIfNotSet),
-            );
-            let cpu_count = sys.cpus().len().max(1) as f32;
-
-            sys.processes()
-                .values()
-                .filter(|p| p.pid().as_u32() != 0)
-                .map(|p| ProcessItem {
-                    has_main_window: false,
-                    pid: p.pid().as_u32(),
-                    parent_pid: p.parent().map(|pp| pp.as_u32()),
-                    name: p.name().to_string_lossy().to_string(),
-                    exe_path: p
-                        .exe()
-                        .map(|e| e.to_string_lossy().to_string())
-                        .unwrap_or_default(),
-                    cpu_usage: (p.cpu_usage() / cpu_count).clamp(0.0, 100.0),
-                    memory_mb: p.memory() as f64 / 1024.0 / 1024.0,
-                    disk_read_bytes_sec: 0.0,
-                    disk_write_bytes_sec: 0.0,
-                    disk_status: process_io::Status::Unavailable,
-                    disk_error_code: None,
-                    run_time_sec: p.run_time(),
-                    start_time: p.start_time(),
-                    thread_count: 0,
-                    handle_count: 0,
-                    status: process_status_ru(p.status()),
-                    icon_base64: None,
-                })
-                .collect()
-        };
-
-        let all_pids: Vec<u32> = list.iter().map(|item| item.pid).collect();
-        let visible_windows = process_window_pids();
-        {
-            let mut previous = io_sample
-                .lock()
-                .map_err(|_| "Состояние процессов заблокировано".to_string())?;
-            let at = Instant::now();
-            let counters = win_proc_counters::collect(&all_pids, true);
-            let live: HashMap<_, _> = list
-                .iter()
-                .map(|item| (item.pid, item.start_time))
-                .collect();
-            previous.retain(|pid, started| live.get(&pid) == Some(&started));
-            for item in &mut list {
-                item.has_main_window = visible_windows.contains(&item.pid);
-                if let Some(counters) = counters.get(&item.pid) {
-                    item.thread_count = counters.threads;
-                    item.handle_count = counters.handles;
-                    let rates = previous.measure(item.pid, item.start_time, counters.io, at);
-                    item.disk_read_bytes_sec = rates.read;
-                    item.disk_write_bytes_sec = rates.written;
-                    item.disk_status = rates.status;
-                    item.disk_error_code = rates.code;
-                }
-            }
-        }
-
-        if let Ok(mut pid_guard) = pid_cache_arc.lock() {
-            pid_guard.clear();
-            pid_guard.insert(0, ("System Idle Process".to_string(), String::new()));
-            pid_guard.insert(4, ("System".to_string(), String::new()));
-            for item in &list {
-                pid_guard.insert(item.pid, (item.name.clone(), item.exe_path.clone()));
-            }
-        }
-
-        for item in &mut list {
-            item.icon_base64 = cached_process_icon(&icon_cache_arc, &item.exe_path);
-        }
-
-        Ok(list)
+        let state = app.state::<AppState>();
+        state
+            .process_intelligence
+            .refresh(&state, true, force.unwrap_or(false))
+            .map(|list| (*list).clone())
     })
     .await
     .map_err(|e| format!("Ошибка потока чтения процессов: {e}"))?
+}
+
+struct ProcessReading {
+    list: Vec<ProcessItem>,
+    native: HashMap<u32, ProcessNativeCounters>,
+    logical_cpus: usize,
+    ram_used: Option<u64>,
+    instant: Instant,
+    history_cutoff: u64,
+}
+
+fn sample_process_list(state: &AppState) -> Result<ProcessReading, String> {
+    let io_sample = &state.process_io_sample;
+    let sys_arc = &state.sys;
+    let pid_cache_arc = &state.pid_cache;
+    let history_cutoff = win_proc_counters::time_ticks();
+    let (mut list, logical_cpus, ram_used) = {
+        let mut sys = sys_arc
+            .lock()
+            .map_err(|_| "Системный монитор заблокирован".to_string())?;
+
+        sys.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::All,
+            true,
+            sysinfo::ProcessRefreshKind::nothing()
+                .with_memory()
+                .with_cpu()
+                .with_exe(sysinfo::UpdateKind::OnlyIfNotSet),
+        );
+        let logical_cpus = match sys.cpus().len() {
+            0 => std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(1),
+            count => count,
+        };
+
+        let list: Vec<ProcessItem> = sys
+            .processes()
+            .values()
+            .filter(|p| p.pid().as_u32() != 0)
+            .map(|p| ProcessItem {
+                has_main_window: false,
+                pid: p.pid().as_u32(),
+                parent_pid: p.parent().map(|pp| pp.as_u32()),
+                name: p.name().to_string_lossy().to_string(),
+                exe_path: p
+                    .exe()
+                    .map(|e| e.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+                cpu_usage: None,
+                memory_mb: p.memory() as f64 / 1024.0 / 1024.0,
+                disk_read_bytes_sec: 0.0,
+                disk_write_bytes_sec: 0.0,
+                disk_status: process_io::Status::Unavailable,
+                disk_error_code: None,
+                run_time_sec: p.run_time(),
+                start_time: p.start_time(),
+                creation_filetime: None,
+                thread_count: None,
+                handle_count: None,
+                status: process_status_ru(p.status()),
+            })
+            .collect();
+        sys.refresh_memory();
+        let ram_used = (sys.total_memory() > 0).then(|| sys.used_memory());
+        (list, logical_cpus, ram_used)
+    };
+
+    #[cfg(windows)]
+    let suspended = PROCESS_SUSPENSIONS
+        .lock()
+        .map(|mut leases| {
+            leases.retain(|_, lease| unsafe {
+                win_process_ffi::WaitForSingleObject(lease.process.0, 0) != 0
+            });
+            leases.keys().cloned().collect::<HashSet<_>>()
+        })
+        .unwrap_or_default();
+
+    let all_pids: Vec<u32> = list.iter().map(|item| item.pid).collect();
+    let visible_windows = process_window_pids();
+    let at = Instant::now();
+    let counters = win_proc_counters::collect(&all_pids, true, history_cutoff);
+    {
+        let mut previous = io_sample
+            .lock()
+            .map_err(|_| "Состояние процессов заблокировано".to_string())?;
+        let live: HashMap<_, _> = list
+            .iter()
+            .map(|item| (item.pid, item.start_time))
+            .collect();
+        previous.retain(|pid, started| live.get(&pid) == Some(&started));
+        for item in &mut list {
+            item.has_main_window = visible_windows.contains(&item.pid);
+            if let Some(counters) = counters.get(&item.pid) {
+                item.thread_count = counters.threads;
+                item.handle_count = counters.handles;
+                #[cfg(windows)]
+                if let Some(creation) = counters
+                    .creation
+                    .filter(|time| win_process_ffi::filetime_to_unix_secs(*time) == item.start_time)
+                {
+                    let creation_ticks = win_process_ffi::filetime_ticks(creation);
+                    let filetime = creation_ticks.to_string();
+                    if let Some(execution_ticks) = counters.execution_ticks {
+                        item.cpu_usage = previous.measure_cpu(
+                            item.pid,
+                            process_io::CpuObservation {
+                                started: item.start_time,
+                                creation_ticks,
+                                execution_ticks,
+                            },
+                            at,
+                            logical_cpus,
+                        );
+                    }
+                    if suspended.contains(&(item.pid, filetime.clone())) {
+                        item.status = "Приостановлен".into();
+                    }
+                    item.creation_filetime = Some(filetime);
+                }
+                let rates = previous.measure(item.pid, item.start_time, counters.io, at);
+                item.disk_read_bytes_sec = rates.read;
+                item.disk_write_bytes_sec = rates.written;
+                item.disk_status = rates.status;
+                item.disk_error_code = rates.code;
+            }
+        }
+    }
+
+    if let Ok(mut pid_guard) = pid_cache_arc.lock() {
+        pid_guard.clear();
+        pid_guard.insert(0, ("System Idle Process".to_string(), String::new()));
+        pid_guard.insert(4, ("System".to_string(), String::new()));
+        for item in &list {
+            pid_guard.insert(item.pid, (item.name.clone(), item.exe_path.clone()));
+        }
+    }
+
+    Ok(ProcessReading {
+        list,
+        native: counters,
+        logical_cpus,
+        ram_used,
+        instant: at,
+        history_cutoff,
+    })
 }
 
 #[tauri::command]
@@ -5721,7 +6434,7 @@ async fn get_process_details(
     let system = Arc::clone(&state.sys);
     tauri::async_runtime::spawn_blocking(move || {
         let mut details = read_process_details(&system, &target)?;
-        let counters = win_proc_counters::collect(&[target.pid], false);
+        let counters = win_proc_counters::collect(&[target.pid], false, 0);
         if let Some(counters) = counters.get(&target.pid) {
             details.thread_count = counters.threads;
             details.handle_count = counters.handles;
@@ -5753,6 +6466,7 @@ fn process_details_reject_reused_pids_and_mismatched_executables() {
         pid: 12_345,
         name: "worker.exe".into(),
         start_time: 1000,
+        creation_filetime: None,
         exe_path: Some(r"C:\Apps\worker.exe".into()),
     };
     assert!(matches_details_target(
@@ -5775,15 +6489,76 @@ fn process_details_reject_reused_pids_and_mismatched_executables() {
     ));
 }
 
+fn display_process_argument(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains('"') && !arg.chars().any(char::is_whitespace) {
+        return arg.to_string();
+    }
+    let mut result = String::from("\"");
+    let mut slashes = 0;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            slashes += 1;
+            continue;
+        }
+        result.extend(std::iter::repeat_n(
+            '\\',
+            if ch == '"' { slashes * 2 + 1 } else { slashes },
+        ));
+        slashes = 0;
+        result.push(ch);
+    }
+    result.extend(std::iter::repeat_n('\\', slashes * 2));
+    result.push('"');
+    result
+}
+
 fn read_process_details(
     system: &Mutex<System>,
     target: &ProcessTargetIdentity,
 ) -> Result<ProcessDetails, String> {
     let pid = target.pid;
-    let sys = system
+    let mut sys = system
         .lock()
         .map_err(|_| "Системный монитор заблокирован".to_string())?;
     let key = sysinfo::Pid::from_u32(pid);
+    #[cfg(windows)]
+    let verified_handle = if let Some(expected) = target.creation_filetime.as_deref() {
+        use win_process_ffi::*;
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if raw.is_null() {
+            return Err(format!(
+                "Свойства PID {pid} недоступны: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let handle = ScopedHandle(raw);
+        let actual = query_handle_creation(raw)
+            .map_err(|err| format!("Не удалось проверить PID {pid}: {err}"))?;
+        if expected.parse::<u64>().ok() != Some(filetime_ticks(actual)) {
+            return Err(format!("Идентичность PID {pid} изменилась"));
+        }
+        Some(handle)
+    } else {
+        None
+    };
+    sys.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::Some(&[key]),
+        true,
+        sysinfo::ProcessRefreshKind::nothing()
+            .with_cmd(sysinfo::UpdateKind::Always)
+            .with_cwd(sysinfo::UpdateKind::Always)
+            .with_exe(sysinfo::UpdateKind::OnlyIfNotSet)
+            .with_memory(),
+    );
+    #[cfg(windows)]
+    if let Some(handle) = verified_handle.as_ref() {
+        let mut exit_code = 0;
+        if unsafe { win_process_ffi::GetExitCodeProcess(handle.0, &mut exit_code) } == 0
+            || exit_code != win_process_ffi::STILL_ACTIVE
+        {
+            return Err(format!("Процесс PID {pid} завершился во время чтения"));
+        }
+    }
     let proc_ref = sys
         .processes()
         .get(&key)
@@ -5820,10 +6595,17 @@ fn read_process_details(
     let command_line = proc_ref
         .cmd()
         .iter()
-        .map(|arg| arg.to_string_lossy().to_string())
+        .map(|arg| display_process_argument(&arg.to_string_lossy()))
         .collect::<Vec<_>>()
         .join(" ");
 
+    let working_dir = proc_ref
+        .cwd()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let inspection_note = (command_line.is_empty() || working_dir.is_empty()).then(||
+        "Windows не предоставила часть параметров. Процесс может быть защищён или недоступен текущему сеансу.".to_string()
+    );
     Ok(ProcessDetails {
         pid,
         parent_pid,
@@ -5831,24 +6613,83 @@ fn read_process_details(
         name,
         exe_path,
         command_line,
-        working_dir: proc_ref
-            .cwd()
-            .map(|c| c.to_string_lossy().to_string())
-            .unwrap_or_default(),
+        working_dir,
+        inspection_note,
         status: process_status_ru(proc_ref.status()),
         cpu_usage: (proc_ref.cpu_usage() / cpu_count).clamp(0.0, 100.0),
         memory_mb: proc_ref.memory() as f64 / 1024.0 / 1024.0,
         virtual_memory_mb: proc_ref.virtual_memory() as f64 / 1024.0 / 1024.0,
         run_time_sec: proc_ref.run_time(),
         start_time: proc_ref.start_time(),
-        thread_count: 0,
-        handle_count: 0,
+        thread_count: None,
+        handle_count: None,
         child_count,
         total_descendants,
     })
 }
 
-fn cached_process_icon(cache: &Mutex<HashMap<String, String>>, path: &str) -> Option<String> {
+const PROCESS_ICON_CACHE_LIMIT: usize = 512;
+
+#[derive(Default)]
+struct ProcessIconCache {
+    entries: HashMap<String, String>,
+    admitted: VecDeque<String>,
+}
+
+impl ProcessIconCache {
+    fn insert(&mut self, key: String, icon: String) {
+        if self.entries.contains_key(&key) {
+            return;
+        }
+        if self.entries.len() == PROCESS_ICON_CACHE_LIMIT
+            && let Some(oldest) = self.admitted.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        self.admitted.push_back(key.clone());
+        self.entries.insert(key, icon);
+    }
+}
+
+#[tauri::command]
+async fn get_process_icons(
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+) -> Result<HashMap<String, Option<String>>, String> {
+    if paths.len() > PROCESS_ICON_CACHE_LIMIT {
+        return Err("Превышен размер запроса иконок процессов".into());
+    }
+    let cache = Arc::clone(&state.icon_cache);
+    let system = Arc::clone(&state.sys);
+    tauri::async_runtime::spawn_blocking(move || {
+        let requested: HashSet<_> = paths
+            .into_iter()
+            .filter(|path| !path.is_empty())
+            .map(|path| path.to_lowercase())
+            .collect();
+        let known: HashMap<_, _> = system
+            .lock()
+            .map_err(|_| "Системный монитор заблокирован")?
+            .processes()
+            .values()
+            .filter_map(|item| item.exe())
+            .filter(|path| path.is_absolute())
+            .map(|path| path.to_string_lossy().into_owned())
+            .filter_map(|path| {
+                let key = path.to_lowercase();
+                requested.contains(&key).then_some((key, path))
+            })
+            .collect();
+        Ok(known
+            .into_iter()
+            .map(|(key, path)| (key, cached_process_icon(&cache, &path)))
+            .collect())
+    })
+    .await
+    .map_err(|err| format!("Ошибка загрузки иконок процессов: {err}"))?
+}
+
+fn cached_process_icon(cache: &Mutex<ProcessIconCache>, path: &str) -> Option<String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return None;
@@ -5856,7 +6697,7 @@ fn cached_process_icon(cache: &Mutex<HashMap<String, String>>, path: &str) -> Op
     let key = trimmed.to_lowercase();
 
     if let Ok(guard) = cache.lock() {
-        if let Some(hit) = guard.get(&key) {
+        if let Some(hit) = guard.entries.get(&key) {
             return if hit.is_empty() {
                 None
             } else {
@@ -5883,6 +6724,11 @@ fn extract_exe_icon_png_base64(_path: &str) -> Option<String> {
 
 #[cfg(target_os = "windows")]
 fn extract_exe_icon_png_base64(path: &str) -> Option<String> {
+    extract_file_icon_png_base64(path, None)
+}
+
+#[cfg(windows)]
+fn extract_file_icon_png_base64(path: &str, index: Option<i32>) -> Option<String> {
     use std::ffi::c_void;
 
     #[repr(C)]
@@ -5931,6 +6777,13 @@ fn extract_exe_icon_png_base64(path: &str) -> Option<String> {
 
     #[link(name = "shell32")]
     unsafe extern "system" {
+        fn ExtractIconExW(
+            path: *const u16,
+            index: i32,
+            large: *mut isize,
+            small: *mut isize,
+            count: u32,
+        ) -> u32;
         fn SHGetFileInfoW(
             path: *const u16,
             file_attributes: u32,
@@ -5972,27 +6825,41 @@ fn extract_exe_icon_png_base64(path: &str) -> Option<String> {
     wide.push(0);
 
     unsafe {
-        let mut info: ShFileInfoW = std::mem::zeroed();
-        let ok = SHGetFileInfoW(
-            wide.as_ptr(),
-            0,
-            &mut info,
-            std::mem::size_of::<ShFileInfoW>() as u32,
-            SHGFI_ICON | SHGFI_SMALLICON,
-        );
-        if ok == 0 || info.h_icon == 0 {
-            return None;
-        }
+        let icon = if let Some(index) = index {
+            let mut icon = 0;
+            let count = ExtractIconExW(wide.as_ptr(), index, &mut icon, std::ptr::null_mut(), 1);
+            if count != 1 || icon == 0 {
+                if icon != 0 {
+                    DestroyIcon(icon);
+                }
+                crate::startup::disabled_exe_icon(&wide)?
+            } else {
+                icon
+            }
+        } else {
+            let mut info: ShFileInfoW = std::mem::zeroed();
+            let ok = SHGetFileInfoW(
+                wide.as_ptr(),
+                0,
+                &mut info,
+                std::mem::size_of::<ShFileInfoW>() as u32,
+                SHGFI_ICON | SHGFI_SMALLICON,
+            );
+            if ok == 0 || info.h_icon == 0 {
+                return None;
+            }
+            info.h_icon
+        };
 
         let mut icon_info: IconInfo = std::mem::zeroed();
-        if GetIconInfo(info.h_icon, &mut icon_info) == 0 || icon_info.hbm_color == 0 {
+        if GetIconInfo(icon, &mut icon_info) == 0 || icon_info.hbm_color == 0 {
             if icon_info.hbm_mask != 0 {
                 DeleteObject(icon_info.hbm_mask);
             }
             if icon_info.hbm_color != 0 {
                 DeleteObject(icon_info.hbm_color);
             }
-            DestroyIcon(info.h_icon);
+            DestroyIcon(icon);
             return None;
         }
 
@@ -6009,7 +6876,7 @@ fn extract_exe_icon_png_base64(path: &str) -> Option<String> {
             if icon_info.hbm_mask != 0 {
                 DeleteObject(icon_info.hbm_mask);
             }
-            DestroyIcon(info.h_icon);
+            DestroyIcon(icon);
             return None;
         }
 
@@ -6044,7 +6911,7 @@ fn extract_exe_icon_png_base64(path: &str) -> Option<String> {
         if icon_info.hbm_mask != 0 {
             DeleteObject(icon_info.hbm_mask);
         }
-        DestroyIcon(info.h_icon);
+        DestroyIcon(icon);
 
         if lines == 0 {
             return None;
@@ -6106,6 +6973,8 @@ fn base64_encode(data: &[u8]) -> String {
 pub struct ProcessTargetIdentity {
     pub pid: u32,
     pub start_time: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creation_filetime: Option<String>,
     pub name: String,
     #[serde(default)]
     pub exe_path: Option<String>,
@@ -6210,6 +7079,9 @@ mod win_process_ffi {
 
     pub struct ScopedHandle(pub Handle);
 
+    // This is an owned process/kernel handle; Windows handles are process-wide.
+    unsafe impl Send for ScopedHandle {}
+
     impl Drop for ScopedHandle {
         fn drop(&mut self) {
             if !self.0.is_null() {
@@ -6240,19 +7112,59 @@ mod win_process_ffi {
             size: *mut u32,
         ) -> i32;
         pub fn IsProcessCritical(handle: Handle, critical: *mut i32) -> i32;
+        pub fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
         pub fn GetExitCodeProcess(handle: Handle, exit_code: *mut u32) -> i32;
         pub fn GetModuleHandleW(module_name: *const u16) -> Handle;
         pub fn GetProcAddress(module: Handle, proc_name: *const u8) -> *mut c_void;
         pub fn GetLastError() -> u32;
     }
 
-    pub type NtProcessFn = unsafe extern "system" fn(process_handle: Handle) -> i32;
-
     pub fn filetime_to_unix_secs(ft: FILETIME) -> u64 {
         const WINDOWS_TICK: u64 = 10_000_000;
         const SEC_TO_UNIX_EPOCH: u64 = 11_644_473_600;
-        let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
-        (ticks / WINDOWS_TICK).saturating_sub(SEC_TO_UNIX_EPOCH)
+        (filetime_ticks(ft) / WINDOWS_TICK).saturating_sub(SEC_TO_UNIX_EPOCH)
+    }
+
+    pub fn filetime_ticks(time: FILETIME) -> u64 {
+        (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
+    }
+
+    pub fn query_handle_creation(handle: Handle) -> std::io::Result<FILETIME> {
+        query_handle_times(handle).map(|(creation, _)| creation)
+    }
+
+    pub fn query_handle_times(handle: Handle) -> std::io::Result<(FILETIME, u64)> {
+        read_times(handle).map(|(creation, _, execution)| (creation, execution))
+    }
+
+    pub(super) fn query_handle_observation(
+        handle: Handle,
+    ) -> std::io::Result<(FILETIME, u64, Option<u64>)> {
+        let (creation, exit, execution) = read_times(handle)?;
+        let exit_ticks = filetime_ticks(exit);
+        let mut code = STILL_ACTIVE;
+        let exited = exit_ticks >= filetime_ticks(creation)
+            && exit_ticks > 0
+            && unsafe { GetExitCodeProcess(handle, &mut code) } != 0
+            && code != STILL_ACTIVE;
+        Ok((
+            creation,
+            execution,
+            exited.then(|| exit_ticks.saturating_sub(116_444_736_000_000_000) / 10_000),
+        ))
+    }
+
+    fn read_times(handle: Handle) -> std::io::Result<(FILETIME, FILETIME, u64)> {
+        let [mut creation, mut exit, mut kernel, mut user] = [FILETIME::default(); 4];
+        if unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) } == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok((
+            creation,
+            exit,
+            filetime_ticks(kernel).saturating_add(filetime_ticks(user)),
+        ))
     }
 
     pub fn query_handle_image_path(handle: Handle) -> Option<String> {
@@ -6267,12 +7179,44 @@ mod win_process_ffi {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ProcessActionOutcome {
+    Terminated,
+    AlreadyExited,
+    AccessDenied,
+    Error,
+}
+
+#[derive(Debug)]
+struct ProcessActionFailure(ProcessActionOutcome, String);
+
+impl From<String> for ProcessActionFailure {
+    fn from(message: String) -> Self {
+        Self(ProcessActionOutcome::Error, message)
+    }
+}
+
+impl ProcessActionFailure {
+    fn windows(pid: u32, operation: &str, code: u32) -> Self {
+        let outcome = match code {
+            5 => ProcessActionOutcome::AccessDenied,
+            87 if operation == "открыть" => ProcessActionOutcome::AlreadyExited,
+            _ => ProcessActionOutcome::Error,
+        };
+        Self(
+            outcome,
+            format!("Не удалось {operation} PID {pid} (Win32 {code})"),
+        )
+    }
+}
+
+#[cfg(windows)]
 fn open_and_verify_process_target(
     target: &ProcessTargetIdentity,
     desired_access: u32,
     sidecar_pid: Option<u32>,
-) -> Result<win_process_ffi::ScopedHandle, String> {
+) -> Result<win_process_ffi::ScopedHandle, ProcessActionFailure> {
     use win_process_ffi::*;
 
     check_process_not_protected(
@@ -6281,14 +7225,17 @@ fn open_and_verify_process_target(
         target.exe_path.as_deref(),
         sidecar_pid,
     )?;
-
-    if target.start_time == 0 {
-        return Err(format!(
-            "Невозможно безопасно подтвердить время запуска процесса {} (PID {})",
-            target.name, target.pid
-        ));
-    }
-
+    let expected = target
+        .creation_filetime
+        .as_deref()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|&ticks| ticks > 0)
+        .ok_or_else(|| {
+            format!(
+                "Точное время запуска PID {} недоступно. Обновите список.",
+                target.pid
+            )
+        })?;
     let handle_raw = unsafe {
         OpenProcess(
             desired_access | PROCESS_QUERY_LIMITED_INFORMATION,
@@ -6297,73 +7244,66 @@ fn open_and_verify_process_target(
         )
     };
     if handle_raw.is_null() {
-        let err = unsafe { GetLastError() };
-        if err == 87 {
-            return Err(format!("Процесс PID {} уже завершён", target.pid));
-        }
-        return Err(format!(
-            "Нет доступа к процессу {} (PID {}, Win32 код {}). Запустите AURORA от имени Администратора",
-            target.name, target.pid, err
+        return Err(ProcessActionFailure::windows(
+            target.pid,
+            "открыть",
+            unsafe { GetLastError() },
         ));
     }
     let handle = ScopedHandle(handle_raw);
 
-    let mut exit_code: u32 = 0;
-    if unsafe { GetExitCodeProcess(handle.0, &mut exit_code) } != 0 && exit_code != STILL_ACTIVE {
-        return Err(format!("Процесс PID {} уже завершился", target.pid));
+    let mut exit_code = 0;
+    if unsafe { GetExitCodeProcess(handle.0, &mut exit_code) } == 0 {
+        return Err(ProcessActionFailure::windows(
+            target.pid,
+            "проверить состояние",
+            unsafe { GetLastError() },
+        ));
     }
-
-    let mut critical_flag: i32 = 0;
-    if unsafe { IsProcessCritical(handle.0, &mut critical_flag) } != 0 && critical_flag != 0 {
-        return Err(format!(
-            "Процесс {} (PID {}) помечен Windows как критический (IsProcessCritical)",
-            target.name, target.pid
+    if exit_code != STILL_ACTIVE {
+        return Err(ProcessActionFailure(
+            ProcessActionOutcome::AlreadyExited,
+            format!("Процесс PID {} уже завершился", target.pid),
         ));
     }
 
-    let mut creation = FILETIME::default();
-    let mut exit = FILETIME::default();
-    let mut kernel = FILETIME::default();
-    let mut user = FILETIME::default();
-    if unsafe { GetProcessTimes(handle.0, &mut creation, &mut exit, &mut kernel, &mut user) } == 0 {
-        let err = unsafe { GetLastError() };
-        return Err(format!(
-            "Не удалось проверить время запуска процесса PID {} (Win32 код {})",
-            target.pid, err
+    let mut critical = 0;
+    if unsafe { IsProcessCritical(handle.0, &mut critical) } == 0 {
+        return Err(ProcessActionFailure::windows(
+            target.pid,
+            "проверить защиту",
+            unsafe { GetLastError() },
         ));
     }
-    let actual_start_time = filetime_to_unix_secs(creation);
-    if actual_start_time != target.start_time {
+    if critical != 0 {
+        return Err(format!("Процесс PID {} помечен Windows как критический", target.pid).into());
+    }
+
+    let creation = query_handle_creation(handle.0).map_err(|err| {
+        format!(
+            "Не удалось проверить время запуска PID {}: {err}",
+            target.pid
+        )
+    })?;
+    if filetime_ticks(creation) != expected || filetime_to_unix_secs(creation) != target.start_time
+    {
         return Err(format!(
-            "Идентичность PID {} изменилась (PID был переиспользован ОС): ожидалось время {}, фактически {}",
-            target.pid, target.start_time, actual_start_time
-        ));
+            "Идентичность PID {} изменилась (PID был переиспользован ОС)",
+            target.pid
+        )
+        .into());
     }
-
-    let actual_image_path = query_handle_image_path(handle.0);
-    if let Some(ref actual_path) = actual_image_path {
-        check_process_not_protected(target.pid, &target.name, Some(actual_path), sidecar_pid)?;
-
-        let expected_stem = normalize_process_stem(&target.name);
-        let actual_stem = normalize_process_stem(actual_path);
-        if !expected_stem.is_empty() && expected_stem != actual_stem {
-            return Err(format!(
-                "Идентичность процесса PID {} не совпадает: ожидался '{}', фактически '{}'",
-                target.pid, target.name, actual_path
-            ));
-        }
-
-        if let Some(ref expected_path) = target.exe_path {
-            let trimmed = expected_path.trim();
-            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case(actual_path) {
-                return Err(format!(
-                    "Путь исполняемого файла PID {} изменился (ожидался '{}', фактически '{}')",
-                    target.pid, trimmed, actual_path
-                ));
-            }
-        }
+    let actual_path = query_handle_image_path(handle.0)
+        .ok_or_else(|| format!("Не удалось подтвердить путь к образу PID {}", target.pid))?;
+    check_process_not_protected(target.pid, &target.name, Some(&actual_path), sidecar_pid)?;
+    if normalize_process_stem(&target.name) != normalize_process_stem(&actual_path)
+        || target
+            .exe_path
+            .as_deref()
+            .is_some_and(|path| !path.eq_ignore_ascii_case(&actual_path))
+    {
+        return Err(format!("Идентичность процесса PID {} не совпадает", target.pid).into());
     }
-
     Ok(handle)
 }
 
@@ -6372,6 +7312,7 @@ struct LiveProcSnap {
     pid: u32,
     ppid: Option<u32>,
     start_time: u64,
+    creation_ticks: Option<u64>,
     name: String,
     exe_path: String,
 }
@@ -6417,6 +7358,13 @@ fn validate_tree_kill_batch(
         ));
     };
     if live_root.start_time != root_target.start_time
+        || live_root.creation_ticks.is_some_and(|ticks| {
+            root_target
+                .creation_filetime
+                .as_deref()
+                .and_then(|value| value.parse().ok())
+                != Some(ticks)
+        })
         || normalize_process_stem(&live_root.name) != normalize_process_stem(&root_target.name)
     {
         return Err(format!(
@@ -6447,6 +7395,10 @@ fn validate_tree_kill_batch(
         if parent_snap.start_time != 0
             && proc_snap.start_time != 0
             && parent_snap.start_time > proc_snap.start_time
+            || parent_snap
+                .creation_ticks
+                .zip(proc_snap.creation_ticks)
+                .is_some_and(|(parent, child)| parent > child)
         {
             continue;
         }
@@ -6514,6 +7466,12 @@ fn validate_tree_kill_batch(
                 ));
             }
             if live_item.start_time != item.start_time
+                || live_item.creation_ticks.is_some_and(|ticks| {
+                    item.creation_filetime
+                        .as_deref()
+                        .and_then(|value| value.parse().ok())
+                        != Some(ticks)
+                })
                 || normalize_process_stem(&live_item.name) != normalize_process_stem(&item.name)
             {
                 return Err(format!(
@@ -6532,109 +7490,263 @@ fn validate_tree_kill_batch(
     Ok(verified_targets)
 }
 
+#[derive(Serialize)]
+struct ProcessActionEntry {
+    pid: u32,
+    outcome: ProcessActionOutcome,
+    detail: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ProcessTerminationReport {
+    status: &'static str,
+    items: Vec<ProcessActionEntry>,
+}
+
+impl ProcessTerminationReport {
+    fn from_items(items: Vec<ProcessActionEntry>) -> Self {
+        let processed = items
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.outcome,
+                    ProcessActionOutcome::Terminated | ProcessActionOutcome::AlreadyExited
+                )
+            })
+            .count();
+        let status = match processed {
+            count if count == items.len() => "complete",
+            0 => "failed",
+            _ => "partial",
+        };
+        Self { status, items }
+    }
+}
+
 #[tauri::command]
-fn kill_process(
+async fn kill_process(
     state: State<'_, AppState>,
     target: ProcessTargetIdentity,
     tree: bool,
     targets: Option<Vec<ProcessTargetIdentity>>,
-) -> Result<(), String> {
+) -> Result<ProcessTerminationReport, String> {
     let sidecar_pid = active_hwmon_sidecar_pid(&state);
+    let system = Arc::clone(&state.sys);
+    tauri::async_runtime::spawn_blocking(move || {
+        kill_process_targets(&system, target, tree, targets, sidecar_pid)
+    })
+    .await
+    .map_err(|err| format!("Ошибка операции завершения процесса: {err}"))?
+}
+
+fn kill_process_targets(
+    system: &Mutex<System>,
+    target: ProcessTargetIdentity,
+    tree: bool,
+    batch: Option<Vec<ProcessTargetIdentity>>,
+    sidecar_pid: Option<u32>,
+) -> Result<ProcessTerminationReport, String> {
     check_process_not_protected(
         target.pid,
         &target.name,
         target.exe_path.as_deref(),
         sidecar_pid,
     )?;
-
-    #[cfg(target_os = "windows")]
+    #[cfg(windows)]
     {
         use win_process_ffi::*;
+        let mut items = Vec::new();
+        let requested = if tree {
+            let batch = batch.ok_or("Для завершения ветки нужен подтверждённый список целей")?;
+            let mut snapshot: Vec<LiveProcSnap> = {
+                let mut sys = system
+                    .lock()
+                    .map_err(|_| "Системный монитор заблокирован".to_string())?;
+                sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+                sys.processes()
+                    .values()
+                    .filter(|p| p.pid().as_u32() != 0)
+                    .map(|p| LiveProcSnap {
+                        pid: p.pid().as_u32(),
+                        ppid: p.parent().map(|pp| pp.as_u32()),
+                        start_time: p.start_time(),
+                        creation_ticks: None,
+                        name: p.name().to_string_lossy().to_string(),
+                        exe_path: p
+                            .exe()
+                            .map(|e| e.to_string_lossy().to_string())
+                            .unwrap_or_default(),
+                    })
+                    .collect()
+            };
 
-        if !tree {
-            let handle = open_and_verify_process_target(&target, PROCESS_TERMINATE, sidecar_pid)?;
-            let ok = unsafe { TerminateProcess(handle.0, 1) };
-            if ok != 0 {
-                return Ok(());
+            let pids: Vec<_> = snapshot.iter().map(|item| item.pid).collect();
+            let observed = win_proc_counters::collect(&pids, false, 0);
+            for item in &mut snapshot {
+                item.creation_ticks = observed
+                    .get(&item.pid)
+                    .and_then(|entry| entry.creation)
+                    .filter(|time| filetime_to_unix_secs(*time) == item.start_time)
+                    .map(filetime_ticks);
             }
-            let err = unsafe { GetLastError() };
-            return Err(format!(
-                "Не удалось завершить процесс {} (PID {}, Win32 код {}). Возможно, требуются права Администратора",
-                target.name, target.pid, err
-            ));
-        }
-
-        let batch = targets.ok_or_else(|| {
-            "Для завершения ветки процессов необходим явно подтверждённый список целей".to_string()
-        })?;
-
-        let snapshot: Vec<LiveProcSnap> = {
-            let mut sys = state
-                .sys
-                .lock()
-                .map_err(|_| "Системный монитор заблокирован".to_string())?;
-            sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-            sys.processes()
-                .values()
-                .filter(|p| p.pid().as_u32() != 0)
-                .map(|p| LiveProcSnap {
-                    pid: p.pid().as_u32(),
-                    ppid: p.parent().map(|pp| pp.as_u32()),
-                    start_time: p.start_time(),
-                    name: p.name().to_string_lossy().to_string(),
-                    exe_path: p
-                        .exe()
-                        .map(|e| e.to_string_lossy().to_string())
-                        .unwrap_or_default(),
-                })
-                .collect()
-        };
-
-        let validated_targets =
-            validate_tree_kill_batch(&target, &batch, &snapshot, std::process::id(), sidecar_pid)?;
-
-        let mut handles: Vec<(ProcessTargetIdentity, ScopedHandle)> =
-            Vec::with_capacity(validated_targets.len());
-        for item in validated_targets {
-            match open_and_verify_process_target(&item, PROCESS_TERMINATE, sidecar_pid) {
-                Ok(h) => handles.push((item, h)),
-                Err(err) => {
-                    if err.contains("уже заверш") {
-                        continue;
-                    }
-                    return Err(err);
+            let verified = validate_tree_kill_batch(
+                &target,
+                &batch,
+                &snapshot,
+                std::process::id(),
+                sidecar_pid,
+            )?;
+            let verified_pids: HashSet<_> = verified.iter().map(|item| item.pid).collect();
+            let mut gone = HashSet::new();
+            for item in batch {
+                if !verified_pids.contains(&item.pid) && gone.insert(item.pid) {
+                    items.push(ProcessActionEntry {
+                        pid: item.pid,
+                        outcome: ProcessActionOutcome::AlreadyExited,
+                        detail: None,
+                    });
                 }
             }
+            verified
+        } else {
+            vec![target]
+        };
+        let to_entry = |pid, ProcessActionFailure(outcome, message)| ProcessActionEntry {
+            pid,
+            outcome,
+            detail: Some(message),
+        };
+        let mut handles = Vec::with_capacity(requested.len());
+        for item in requested {
+            match open_and_verify_process_target(
+                &item,
+                PROCESS_TERMINATE | 0x0010_0000,
+                sidecar_pid,
+            ) {
+                Ok(handle) => handles.push((item.pid, handle)),
+                Err(failure) if failure.0 != ProcessActionOutcome::Error => {
+                    items.push(to_entry(item.pid, failure))
+                }
+                Err(failure) => return Err(failure.1),
+            }
+        }
+        // A denied target blocks the unmodified batch before a termination is attempted.
+        if tree
+            && items
+                .iter()
+                .any(|item| item.outcome == ProcessActionOutcome::AccessDenied)
+        {
+            items.extend(handles.into_iter().map(|(pid, _)| ProcessActionEntry {
+                pid,
+                outcome: ProcessActionOutcome::Error,
+                detail: Some("Операция для ветки остановлена перед изменениями".into()),
+            }));
+            return Ok(ProcessTerminationReport::from_items(items));
         }
 
-        let mut terminated = 0usize;
-        let mut last_err: Option<String> = None;
-        for (item, handle) in handles {
-            let ok = unsafe { TerminateProcess(handle.0, 1) };
-            if ok != 0 {
-                terminated += 1;
+        let mut requested_termination = Vec::new();
+        for (pid, handle) in handles {
+            if unsafe { TerminateProcess(handle.0, 1) } != 0 {
+                requested_termination.push((pid, handle));
+                continue;
+            }
+            let code = unsafe { GetLastError() };
+            if unsafe { WaitForSingleObject(handle.0, 0) } == 0 {
+                items.push(ProcessActionEntry {
+                    pid,
+                    outcome: ProcessActionOutcome::AlreadyExited,
+                    detail: None,
+                });
             } else {
-                let code = unsafe { GetLastError() };
-                last_err = Some(format!(
-                    "Не удалось завершить {} (PID {}, Win32 код {})",
-                    item.name, item.pid, code
+                items.push(to_entry(
+                    pid,
+                    ProcessActionFailure::windows(pid, "завершить", code),
                 ));
             }
         }
-
-        if let Some(err) = last_err {
-            if terminated == 0 {
-                return Err(err);
-            }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for (pid, handle) in requested_termination {
+            let remaining = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u32;
+            let entry = if unsafe { WaitForSingleObject(handle.0, remaining) } == 0 {
+                ProcessActionEntry {
+                    pid,
+                    outcome: ProcessActionOutcome::Terminated,
+                    detail: None,
+                }
+            } else {
+                ProcessActionEntry {
+                    pid,
+                    outcome: ProcessActionOutcome::Error,
+                    detail: Some("Windows приняла запрос, завершение пока не подтверждено".into()),
+                }
+            };
+            items.push(entry);
         }
-        Ok(())
+        Ok(ProcessTerminationReport::from_items(items))
     }
-
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(windows))]
     {
-        let _ = targets;
-        Err("Управление процессами поддерживается только в Windows".to_string())
+        let _ = (system, target, tree, batch);
+        Err("Управление процессами поддерживается только в Windows".into())
     }
+}
+
+#[cfg(windows)]
+struct ProcessSuspension {
+    process: win_process_ffi::ScopedHandle,
+    _state: win_process_ffi::ScopedHandle,
+}
+
+#[cfg(windows)]
+type ProcessSuspensions = HashMap<(u32, String), ProcessSuspension>;
+#[cfg(windows)]
+static PROCESS_SUSPENSIONS: std::sync::LazyLock<Mutex<ProcessSuspensions>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(windows)]
+fn freeze_process(process: win_process_ffi::ScopedHandle) -> Result<ProcessSuspension, String> {
+    use std::ffi::c_void;
+    use win_process_ffi::*;
+    type Create = unsafe extern "system" fn(*mut Handle, u32, *const c_void, Handle, u32) -> i32;
+    type Change = unsafe extern "system" fn(Handle, Handle, u32, *mut c_void, usize, u32) -> i32;
+    let ntdll_name: Vec<_> = "ntdll.dll\0".encode_utf16().collect();
+    let (create, change) = unsafe {
+        let module = GetModuleHandleW(ntdll_name.as_ptr());
+        if module.is_null() {
+            return Err("Системный модуль управления процессами недоступен".into());
+        }
+        let create = GetProcAddress(module, c"NtCreateProcessStateChange".as_ptr().cast());
+        let change = GetProcAddress(module, c"NtChangeProcessState".as_ptr().cast());
+        if create.is_null() || change.is_null() {
+            return Err("Для безопасной приостановки требуется Windows 11 с поддержкой Process State Change".into());
+        }
+        (
+            std::mem::transmute::<*mut c_void, Create>(create),
+            std::mem::transmute::<*mut c_void, Change>(change),
+        )
+    };
+    let mut raw = std::ptr::null_mut();
+    let status = unsafe { create(&mut raw, 1, std::ptr::null(), process.0, 0) };
+    if status < 0 || raw.is_null() {
+        return Err(format!(
+            "Не удалось создать состояние процесса (NTSTATUS 0x{:08X})",
+            status as u32
+        ));
+    }
+    let state = ScopedHandle(raw);
+    let status = unsafe { change(state.0, process.0, 0, std::ptr::null_mut(), 0, 0) };
+    if status < 0 {
+        return Err(format!(
+            "Не удалось приостановить процесс (NTSTATUS 0x{:08X})",
+            status as u32
+        ));
+    }
+    Ok(ProcessSuspension {
+        process,
+        _state: state,
+    })
 }
 
 #[tauri::command]
@@ -6650,55 +7762,37 @@ fn suspend_process(
         target.exe_path.as_deref(),
         sidecar_pid,
     )?;
-
-    #[cfg(target_os = "windows")]
+    #[cfg(windows)]
     {
-        use win_process_ffi::*;
-
-        let handle = open_and_verify_process_target(&target, PROCESS_SUSPEND_RESUME, sidecar_pid)?;
-
-        let ntdll_name: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
-        let fn_name: &[u8] = if suspend {
-            b"NtSuspendProcess\0"
+        let creation = target
+            .creation_filetime
+            .clone()
+            .ok_or("Точное время запуска недоступно")?;
+        let key = (target.pid, creation);
+        let mut leases = PROCESS_SUSPENSIONS
+            .lock()
+            .map_err(|_| "Состояние приостановки недоступно")?;
+        if suspend {
+            if leases.contains_key(&key) {
+                return Ok(());
+            }
+            let handle = open_and_verify_process_target(
+                &target,
+                win_process_ffi::PROCESS_SUSPEND_RESUME | 0x0200 | 0x0010_0000,
+                sidecar_pid,
+            )
+            .map_err(|failure| failure.1)?;
+            leases.insert(key, freeze_process(handle)?);
         } else {
-            b"NtResumeProcess\0"
-        };
-
-        let status = unsafe {
-            let ntdll = GetModuleHandleW(ntdll_name.as_ptr());
-            if ntdll.is_null() {
-                return Err("Не удалось получить дескриптор ntdll.dll".to_string());
-            }
-
-            let proc_addr = GetProcAddress(ntdll, fn_name.as_ptr());
-            if proc_addr.is_null() {
-                return Err("Функция NtSuspendProcess/NtResumeProcess недоступна".to_string());
-            }
-            let nt_fn: NtProcessFn = std::mem::transmute(proc_addr);
-            nt_fn(handle.0)
-        };
-
-        drop(handle);
-
-        if status < 0 {
-            return Err(format!(
-                "{} завершился с NTSTATUS 0x{:08X}",
-                if suspend {
-                    "NtSuspendProcess"
-                } else {
-                    "NtResumeProcess"
-                },
-                status as u32
-            ));
+            // Closing our kernel state object drops only our own outstanding freeze.
+            leases.remove(&key);
         }
-
         Ok(())
     }
-
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(windows))]
     {
         let _ = suspend;
-        Err("Заморозка процессов поддерживается только в Windows".to_string())
+        Err("Приостановка процессов поддерживается только в Windows".into())
     }
 }
 
@@ -7278,7 +8372,12 @@ pub fn run() {
     let power_timer = Arc::new(power_manager::PowerTimerManager::new());
     let net_optimizer = Arc::new(net_optimizer::NetworkOptimizerManager::new());
     let history_buffer = Arc::new(RwLock::new(VecDeque::new()));
-    telemetry::start_sampler(Arc::clone(&hw_telemetry), Arc::clone(&history_buffer));
+    telemetry::start_sampler(
+        Arc::clone(&hw_telemetry),
+        Arc::clone(&hwmon_watchdog),
+        Arc::clone(&hw_sidecar_child),
+        Arc::clone(&history_buffer),
+    );
 
     start_background_services(
         Arc::clone(&sys),
@@ -7291,14 +8390,23 @@ pub fn run() {
     );
 
     tauri::Builder::default()
+        .manage(aurora_core::CoreState(Arc::new(
+            aurora_core::operations::Core::new(profile::file("core-history.json").ok()),
+        )))
+        .manage(Arc::new(app_manager::Apps::default()))
+        .manage(storage_intelligence::StorageTools::default())
+        .manage(toolbox::Toolbox::default())
+        .manage(Arc::new(network_intelligence::NetworkResults::default()))
+        .manage(Arc::new(system_diagnostics::Diagnostics::default()))
+        .manage(Arc::new(system_diagnostics::engine::Engine::default()))
         .manage(ShowMainOnReady(AtomicBool::new(!start_in_tray)))
         .manage(AppState {
             sys,
             networks,
             networks_last_refresh,
             disk_space,
-            ping_cache: Arc::new(Mutex::new(ExternalPingCache::default())),
             process_io_sample: Arc::new(Mutex::new(process_io::History::default())),
+            process_intelligence: Arc::new(process_intelligence::ProcessIntelligence::default()),
             pid_cache: Arc::new(Mutex::new(HashMap::new())),
             hw_telemetry,
             hw_sidecar_child,
@@ -7306,7 +8414,7 @@ pub fn run() {
             storage_scanner,
             power_timer,
             net_optimizer,
-            icon_cache: Arc::new(Mutex::new(HashMap::new())),
+            icon_cache: Arc::new(Mutex::new(ProcessIconCache::default())),
             drop_hub: Arc::new(drop_server::DropHub::new()),
             tray_ping_item: Mutex::new(None),
             history_buffer,
@@ -7314,6 +8422,10 @@ pub fn run() {
             net_monitor: Arc::new(Mutex::new(net_monitor::NetworkMonitorState::new())),
         })
         .setup(|app| {
+            #[cfg(windows)]
+            app.manage(Arc::new(services_manager::Services::default()));
+            #[cfg(windows)]
+            app.manage(Arc::new(cleanup_center::Plans::default()));
             #[cfg(target_os = "windows")]
             if let Some(window) = app.get_webview_window("main")
                 && let Ok(hwnd) = window.hwnd()
@@ -7374,7 +8486,7 @@ pub fn run() {
                 api.prevent_close();
                 if window.label() == "main" {
                     if let Some(hud) = window.app_handle().get_webview_window("tray_hud") {
-                        let _ = hud.hide();
+                        let _ = set_tray_hud_visibility(&hud, false);
                     }
                 }
                 if window.hide().is_ok() && window.label() == "main" {
@@ -7391,6 +8503,55 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             main_window_ready,
+            #[cfg(windows)]
+            services_manager::services_cached,
+            #[cfg(windows)]
+            services_manager::services_inventory,
+            #[cfg(windows)]
+            services_manager::services_details,
+            #[cfg(windows)]
+            services_manager::services_process,
+            #[cfg(windows)]
+            services_manager::services_task,
+            #[cfg(windows)]
+            services_manager::services_file_inspector,
+            #[cfg(windows)]
+            services_manager::services_snapshots,
+            #[cfg(windows)]
+            services_manager::services_compare,
+            #[cfg(windows)]
+            services_manager::services_snapshot_delete,
+            #[cfg(windows)]
+            services_manager::services_links,
+            app_manager::apps_inventory,
+            app_manager::apps_cached,
+            app_manager::apps_icons,
+            #[cfg(windows)]
+            app_manager::apps_details,
+            #[cfg(windows)]
+            app_manager::apps_activity,
+            #[cfg(windows)]
+            app_manager::apps_startup,
+            #[cfg(windows)]
+            app_manager::apps_size,
+            #[cfg(windows)]
+            app_manager::apps_security,
+            #[cfg(windows)]
+            app_manager::apps_open,
+            app_manager::apps_snapshot_list,
+            app_manager::apps_snapshot_save,
+            app_manager::apps_snapshot_delete,
+            app_manager::apps_snapshot_compare,
+            app_manager::apps_export,
+            aurora_core::core_operations,
+            aurora_core::core_cancel_operation,
+            aurora_core::core_history,
+            aurora_core::core_history_clear,
+            aurora_core::core_history_preferences,
+            aurora_core::core_export,
+            aurora_core::core_change_polling_rate,
+            aurora_core::core_rollback_preview,
+            aurora_core::core_rollback_apply,
             get_system_metrics,
             get_power_timer_state,
             schedule_power_timer,
@@ -7399,12 +8560,38 @@ pub fn run() {
             cancel_shutdown,
             system_power_action,
             get_startup_items,
+            startup::get_startup_visuals,
             toggle_startup_item,
             remove_startup_entry,
             open_item_location,
             get_available_drives,
             scan_storage,
             scan_drive_storage,
+            storage_intelligence::insights::storage_insights_page,
+            storage_intelligence::insights::storage_insights_recheck,
+            storage_intelligence::insights::storage_insights_export,
+            storage_intelligence::storage_find_duplicates,
+            storage_intelligence::file_commands::storage_compare_pick,
+            storage_intelligence::file_commands::storage_file_details,
+            storage_intelligence::file_commands::storage_details_export,
+            storage_intelligence::file_commands::storage_file_compare,
+            storage_intelligence::file_commands::storage_compare_export,
+            storage_intelligence::file_commands::storage_zip_inspect,
+            storage_intelligence::file_commands::storage_zip_page,
+            storage_intelligence::file_commands::storage_zip_export,
+            storage_intelligence::image_commands::storage_similar_search,
+            storage_intelligence::image_commands::storage_similar_summary,
+            storage_intelligence::image_commands::storage_similar_page,
+            storage_intelligence::image_commands::storage_similar_members,
+            storage_intelligence::image_commands::storage_image_preview,
+            storage_intelligence::image_commands::storage_image_metadata,
+            storage_intelligence::image_commands::storage_metadata_export,
+            storage_intelligence::storage_duplicate_summary,
+            storage_intelligence::storage_duplicate_page,
+            storage_intelligence::storage_duplicate_members,
+            storage_intelligence::storage_hash_files,
+            storage_intelligence::storage_preview_png,
+            storage_intelligence::storage_export_results,
             get_storage_directory,
             locate_storage_file,
             cancel_storage_scan,
@@ -7416,6 +8603,7 @@ pub fn run() {
             app_exit,
             hide_to_tray,
             restore_from_tray,
+            hide_tray_hud,
             flush_dns,
             probe_game_routes,
             get_network_optimizer_status,
@@ -7424,9 +8612,33 @@ pub fn run() {
             tune_ethernet_adapter,
             get_ethernet_tuned,
             set_ethernet_tuned,
-            scan_cleanup_targets,
-            execute_cleanup,
+            #[cfg(windows)]
+            cleanup_center::scan_cleanup_targets,
+            #[cfg(windows)]
+            cleanup_center::execute_cleanup,
+            #[cfg(windows)]
+            cleanup_center::cleanup_page,
+            #[cfg(windows)]
+            cleanup_center::cleanup_inspect_file,
+            #[cfg(windows)]
+            cleanup_center::inspectors::cleanup_inventory,
+            #[cfg(windows)]
+            cleanup_center::inspectors::cleanup_leftovers,
+            #[cfg(windows)]
+            cleanup_center::inspectors::cleanup_component,
+            #[cfg(windows)]
+            cleanup_center::inspectors::cleanup_windows,
             get_process_list,
+            process_intelligence::process_history,
+            process_intelligence::process_overview,
+            process_intelligence::process_compare,
+            process_intelligence::process_group_summary,
+            process_intelligence::process_recordings,
+            process_intelligence::process_record,
+            process_intelligence::process_record_stop,
+            process_intelligence::process_record_manage,
+            process_intelligence::export::process_measurements_export,
+            get_process_icons,
             get_process_details,
             get_process_labels,
             kill_process,
@@ -7435,6 +8647,25 @@ pub fn run() {
             get_network_telemetry,
             probe_network_health,
             get_network_connections,
+            network_intelligence::network_inspect,
+            network_intelligence::network_export,
+            system_diagnostics::system_diagnostics_cached,
+            system_diagnostics::system_diagnostics_scan,
+            system_diagnostics::system_diagnostics_drivers,
+            system_diagnostics::system_diagnostics_driver_ids,
+            system_diagnostics::system_diagnostics_device_manager,
+            system_diagnostics::system_diagnostics_export,
+            system_diagnostics::engine::unified_registry,
+            system_diagnostics::engine::unified_scan,
+            system_diagnostics::engine::unified_latest,
+            system_diagnostics::engine::unified_snapshot_list,
+            system_diagnostics::engine::unified_snapshot_get,
+            system_diagnostics::engine::unified_snapshot_save,
+            system_diagnostics::engine::unified_snapshot_delete,
+            system_diagnostics::engine::unified_snapshot_retention,
+            system_diagnostics::engine::unified_compare,
+            system_diagnostics::engine::unified_preset,
+            system_diagnostics::engine::unified_export,
             start_drop_session,
             stop_drop_session,
             get_drop_session,
@@ -7463,6 +8694,13 @@ pub fn run() {
             archive::archive_get_progress,
             archive::archive_cancel,
             archive::archive_inspect_paths,
+            toolbox::toolbox_qr,
+            toolbox::toolbox_text_diff,
+            toolbox::toolbox_export,
+            toolbox::toolbox_hash_pick,
+            toolbox::toolbox_hash_clear,
+            toolbox::toolbox_hash_file,
+            toolbox::toolbox_hash_text,
             archive::archive_pick_files,
             archive::archive_pick_folder,
             archive::archive_create
@@ -7473,11 +8711,68 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
+    async fn execute_drive_storage_scan_test(
+        coordinator: Arc<StorageScanCoordinator>,
+        path: String,
+        profile: bool,
+    ) -> Result<ScanResult, String> {
+        let folder = tempfile::tempdir().map_err(|err| err.to_string())?;
+        let core = Arc::new(aurora_core::operations::Core::new(Some(
+            folder.path().join("history.json"),
+        )));
+        core.run(CoreKind::StorageScan, true, Arc::new(|| {}), |job| {
+            execute_drive_storage_scan(coordinator, path, profile, job)
+        })
+        .map_err(CoreFailure::old_message)
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn native_suspension_is_released_when_its_state_handle_closes() {
+        use std::os::windows::process::CommandExt;
+        let child = windows_host::system_command("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "Start-Sleep -Milliseconds 1100; exit 0",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        let mut child = ChildCleanupGuard(Some(child));
+        let pid = child.0.as_ref().unwrap().id();
+        let handle = unsafe {
+            win_process_ffi::OpenProcess(
+                win_process_ffi::PROCESS_QUERY_LIMITED_INFORMATION
+                    | win_process_ffi::PROCESS_SUSPEND_RESUME
+                    | 0x0200
+                    | 0x0010_0000,
+                0,
+                pid,
+            )
+        };
+        assert!(!handle.is_null());
+        let frozen = freeze_process(win_process_ffi::ScopedHandle(handle)).unwrap();
+        std::thread::sleep(Duration::from_millis(1450));
+        assert!(child.0.as_mut().unwrap().try_wait().unwrap().is_none());
+        drop(frozen);
+        let deadline = Instant::now() + Duration::from_secs(7);
+        let status = loop {
+            if let Some(status) = child.0.as_mut().unwrap().try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "test process did not resume");
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        assert!(status.success());
+    }
+
     use super::*;
 
     #[test]
     fn sidecar_path_resolves_to_clean_absolute_file() {
-        let resolved = find_hwmon_sidecar_exe().expect("nexus-hwmon.exe should be found");
+        let resolved =
+            find_hwmon_sidecar_exe().expect("bundled hwmon/aurora-hwmon.exe should be found");
         println!("Resolved sidecar path: {:?}", resolved);
         assert!(resolved.is_absolute(), "Sidecar path must be absolute");
         assert!(
@@ -7502,10 +8797,11 @@ mod tests {
     fn storage_temp_fallback_includes_nvme_smart_temperatures() {
         let mock_lhm = vec![StorageTempItem {
             name: "Samsung SSD 980 PRO".to_string(),
-            temp_c: None,
-            used_percent: None,
+            temp_c: Some(88.0),
+            ..Default::default()
         }];
         let mock_smart = vec![storage_smart::SmartDiskMetrics {
+            nvme: None,
             device_id: Some(0),
             serial_number: "SN-980".to_string(),
             model: "Samsung SSD 980 PRO".to_string(),
@@ -7517,6 +8813,7 @@ mod tests {
             power_on_hours: Some(500),
             power_cycles: Some(50),
             temp_c: Some(42),
+            temperature_channels: Vec::new(),
             tbw_tb: Some(5.0),
             read_tb: Some(6.0),
         }];
@@ -7524,6 +8821,25 @@ mod tests {
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].temp_c, Some(42.0));
         assert_eq!(merged[0].used_percent, Some(64.5));
+        let mut wrong_drive = mock_lhm[0].clone();
+        wrong_drive.device_id = Some(5);
+        assert_eq!(
+            merge_lhm_storage_items(&[wrong_drive], &mock_smart, None)[0].temp_c,
+            None
+        );
+        let mut actual = mock_lhm[0].clone();
+        actual.temperature_kind = Some("nvme_composite".into());
+        actual.temp_c = Some(45.0);
+        actual.temperature_channels.push(StorageTemperatureChannel {
+            index: 11,
+            name: "Critical Temperature".into(),
+            kind: "critical_limit".into(),
+            temp_c: 88.0,
+        });
+        assert_eq!(
+            merge_lhm_storage_items(&[actual], &mock_smart, None)[0].temp_c,
+            Some(45.0)
+        );
 
         let items = build_storage_temp_items(&[]);
         println!("Storage temp items: {:#?}", items);
@@ -7678,7 +8994,7 @@ mod tests {
         use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let child = std::process::Command::new("ping.exe")
+        let child = crate::windows_host::system_command("ping.exe")
             .args(["-n", "30", "127.0.0.1"])
             .creation_flags(CREATE_NO_WINDOW)
             .stdout(std::process::Stdio::null())
@@ -7714,10 +9030,28 @@ mod tests {
             "Child start_time must be readable via sysinfo"
         );
 
+        use std::os::windows::io::AsRawHandle;
+        let creation = win_process_ffi::filetime_ticks(
+            win_process_ffi::query_handle_creation(guard.0.as_ref().unwrap().as_raw_handle())
+                .unwrap(),
+        );
+
         // Mismatched start_time -> rejected (simulates PID reuse)
+        let wrong_ticks = ProcessTargetIdentity {
+            pid,
+            start_time: observed_start_time,
+            creation_filetime: Some((creation + 1).to_string()),
+            name: "ping.exe".into(),
+            exe_path: Some(observed_exe_path.clone()),
+        };
+        assert!(
+            open_and_verify_process_target(&wrong_ticks, win_process_ffi::PROCESS_TERMINATE, None)
+                .is_err()
+        );
         let wrong_time = ProcessTargetIdentity {
             pid,
             start_time: observed_start_time + 5,
+            creation_filetime: Some(creation.to_string()),
             name: "ping.exe".to_string(),
             exe_path: Some(observed_exe_path.clone()),
         };
@@ -7731,6 +9065,7 @@ mod tests {
         let zero_time = ProcessTargetIdentity {
             pid,
             start_time: 0,
+            creation_filetime: Some(creation.to_string()),
             name: "ping.exe".to_string(),
             exe_path: None,
         };
@@ -7744,6 +9079,7 @@ mod tests {
         let wrong_name = ProcessTargetIdentity {
             pid,
             start_time: observed_start_time,
+            creation_filetime: Some(creation.to_string()),
             name: "completely_different.exe".to_string(),
             exe_path: Some(observed_exe_path.clone()),
         };
@@ -7757,6 +9093,7 @@ mod tests {
         let wrong_exe = ProcessTargetIdentity {
             pid,
             start_time: observed_start_time,
+            creation_filetime: Some(creation.to_string()),
             name: "ping.exe".to_string(),
             exe_path: Some(r"C:\Temp\evil_fake_ping.exe".to_string()),
         };
@@ -7770,6 +9107,7 @@ mod tests {
         let exact = ProcessTargetIdentity {
             pid,
             start_time: observed_start_time,
+            creation_filetime: Some(creation.to_string()),
             name: "ping.exe".to_string(),
             exe_path: if observed_exe_path.is_empty() {
                 None
@@ -7799,6 +9137,7 @@ mod tests {
                 pid: 6704,
                 ppid: Some(4000),
                 start_time: 100,
+                creation_ticks: None,
                 name: "explorer.exe".to_string(),
                 exe_path: r"C:\Windows\explorer.exe".to_string(),
             },
@@ -7806,6 +9145,7 @@ mod tests {
                 pid: 25936,
                 ppid: Some(6704),
                 start_time: 200,
+                creation_ticks: None,
                 name: "chrome.exe".to_string(),
                 exe_path: r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_string(),
             },
@@ -7813,6 +9153,7 @@ mod tests {
                 pid: 25937,
                 ppid: Some(25936),
                 start_time: 210,
+                creation_ticks: None,
                 name: "chrome.exe".to_string(),
                 exe_path: r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_string(),
             },
@@ -7820,6 +9161,7 @@ mod tests {
                 pid: 1001,
                 ppid: Some(6704),
                 start_time: 300,
+                creation_ticks: None,
                 name: "steam.exe".to_string(),
                 exe_path: r"C:\Program Files (x86)\Steam\steam.exe".to_string(),
             },
@@ -7827,6 +9169,7 @@ mod tests {
                 pid: 1002,
                 ppid: Some(1001),
                 start_time: 310,
+                creation_ticks: None,
                 name: "steamwebhelper.exe".to_string(),
                 exe_path: r"C:\Program Files (x86)\Steam\bin\cef\steamwebhelper.exe".to_string(),
             },
@@ -7834,6 +9177,7 @@ mod tests {
                 pid: 9001,
                 ppid: Some(1001),
                 start_time: 400,
+                creation_ticks: None,
                 name: "svchost.exe".to_string(),
                 exe_path: r"C:\Windows\System32\svchost.exe".to_string(),
             },
@@ -7842,6 +9186,7 @@ mod tests {
         let explorer_root = ProcessTargetIdentity {
             pid: 6704,
             start_time: 100,
+            creation_filetime: None,
             name: "explorer.exe".to_string(),
             exe_path: None,
         };
@@ -7860,12 +9205,14 @@ mod tests {
         let chrome_root = ProcessTargetIdentity {
             pid: 25936,
             start_time: 200,
+            creation_filetime: None,
             name: "chrome.exe".to_string(),
             exe_path: Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_string()),
         };
         let chrome_child = ProcessTargetIdentity {
             pid: 25937,
             start_time: 210,
+            creation_filetime: None,
             name: "chrome.exe".to_string(),
             exe_path: Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_string()),
         };
@@ -7883,6 +9230,7 @@ mod tests {
         let unrelated_steam = ProcessTargetIdentity {
             pid: 1001,
             start_time: 300,
+            creation_filetime: None,
             name: "steam.exe".to_string(),
             exe_path: None,
         };
@@ -7902,6 +9250,7 @@ mod tests {
         let reused_child = ProcessTargetIdentity {
             pid: 25937,
             start_time: 999,
+            creation_filetime: None,
             name: "chrome.exe".to_string(),
             exe_path: None,
         };
@@ -7921,12 +9270,14 @@ mod tests {
         let steam_root = ProcessTargetIdentity {
             pid: 1001,
             start_time: 300,
+            creation_filetime: None,
             name: "steam.exe".to_string(),
             exe_path: None,
         };
         let steam_child = ProcessTargetIdentity {
             pid: 1002,
             start_time: 310,
+            creation_filetime: None,
             name: "steamwebhelper.exe".to_string(),
             exe_path: None,
         };
@@ -7957,7 +9308,7 @@ mod tests {
 
         let toggled_name = toggle_startup_folder_entry_in_dirs(&base_str, false, &allowed)
             .expect("Disable in allowed Startup dir must succeed");
-        assert_eq!(toggled_name, "MyApp.lnk");
+        assert_eq!(toggled_name, ("MyApp.lnk".into(), true));
         assert!(!lnk.exists());
         assert!(disabled_lnk.exists());
 
@@ -8077,7 +9428,7 @@ mod tests {
         // NTFS directory junction inside Startup works without elevation and triggers FILE_ATTRIBUTE_REPARSE_POINT
         let junction_path = startup_dir.join("LinkDir.lnk");
         let junction_disabled = startup_dir.join("LinkDir.lnk.disabled");
-        let mklink_status = std::process::Command::new("cmd")
+        let mklink_status = crate::windows_host::system_command("cmd")
             .args([
                 "/C",
                 "mklink",
@@ -8174,6 +9525,134 @@ mod tests {
     }
 
     #[test]
+    fn startup_reports_unconfirmed_and_partial_mutations_without_claiming_success() {
+        let item: StartupItem = serde_json::from_value(serde_json::json!({
+            "id": "fixture", "name": "demo", "command": "local", "clean_path": "",
+            "location": "fixture", "enabled": false, "file_exists": true, "phantom": false
+        }))
+        .unwrap();
+        let mut snapshot = StartupSnapshot {
+            items: HashMap::from([(item.id.clone(), item.clone())]),
+            observed_at: Some(12),
+        };
+        let mut item = item;
+        item.id = r"dir|C:/Fixture/demo.exe".into();
+        item.command = "C:/Fixture/demo.exe.disabled".into();
+        item.clean_path = item.command.clone();
+        let mut active_path = item.clone();
+        active_path.command = "C:/Fixture/demo.exe".into();
+        active_path.clean_path = active_path.command.clone();
+        let unconfirmed =
+            toggle_and_verify_startup(&mut snapshot, &item, true, |_, _| Ok(()), Vec::new);
+        assert_eq!(unconfirmed.status, StartupToggleStatus::Unconfirmed);
+        assert!(unconfirmed.item.is_none());
+        let partial = toggle_and_verify_startup(
+            &mut snapshot,
+            &item,
+            true,
+            |_, _| {
+                Err(StartupWriteFailure {
+                    detail: "approval denied".into(),
+                    prior_change: true,
+                })
+            },
+            || vec![active_path.clone()],
+        );
+        assert_eq!(partial.status, StartupToggleStatus::Partial);
+        let current = partial.item.unwrap();
+        assert!(!current.enabled);
+        assert_eq!(snapshot.items[&item.id].command, active_path.command);
+        active_path.enabled = true;
+        let retried = toggle_and_verify_startup(
+            &mut snapshot,
+            &current,
+            true,
+            |_, _| Ok(()),
+            || vec![active_path],
+        );
+        assert_eq!(retried.status, StartupToggleStatus::Applied);
+        assert!(retried.item.unwrap().enabled);
+        assert_eq!(snapshot.observed_at, None);
+    }
+
+    #[test]
+    fn storage_index_budget_and_generation_are_bounded_independently() {
+        use std::ffi::OsStr;
+        let budget = IndexBudget {
+            objects: AtomicU64::new(2),
+            estimated_bytes: AtomicU64::new(1024),
+        };
+        assert!(budget.reserve(OsStr::new("中文")));
+        assert!(budget.reserve(OsStr::new("кириллица")));
+        assert!(!budget.reserve(OsStr::new("c")));
+        let bytes = IndexBudget {
+            objects: AtomicU64::new(20),
+            estimated_bytes: AtomicU64::new(193),
+        };
+        assert!(!bytes.reserve(OsStr::new("large")));
+        let coordinator = Arc::new(StorageScanCoordinator::new());
+        let first = coordinator.begin_scan("C:/Fixture".into());
+        let index = storage_index::StorageIndex {
+            path: PathBuf::from("C:/Fixture"),
+            root: Default::default(),
+            is_partial: false,
+            coverage: Default::default(),
+            largest: Default::default(),
+            page_revision: Default::default(),
+            empty_checks: Default::default(),
+        };
+        coordinator.store_index(first.scan_id, index).unwrap();
+        assert!(coordinator.index_is_current(first.scan_id));
+        let next = coordinator.begin_scan(r"c:\fixture".into());
+        assert!(!coordinator.index_is_current(first.scan_id));
+        assert!(first.cancel_token.load(Ordering::SeqCst));
+        assert!(!next.cancel_token.load(Ordering::SeqCst));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn storage_subdirectory_requires_the_pinned_indices_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let a = root.path().join("А");
+        let b = root.path().join("Б");
+        let child = a.join("Папка");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        let anchors_a = cleanup_fs::pin_directories(&a, true).unwrap();
+        let anchors_b = cleanup_fs::pin_directories(&b, true).unwrap();
+        assert!(cleanup_fs::open_storage_subdirectory(&child, anchors_a.last().unwrap()).is_ok());
+        assert!(cleanup_fs::open_storage_subdirectory(&child, anchors_b.last().unwrap()).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn storage_scans_unicode_hardlinks_as_distinct_logical_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("данные");
+        std::fs::create_dir(&data).unwrap();
+        let original = data.join("原本.txt");
+        let link = dir.path().join("ссылка.txt");
+        std::fs::write(&original, b"1234").unwrap();
+        std::fs::hard_link(&original, &link).unwrap();
+        let coordinator = Arc::new(StorageScanCoordinator::new());
+        let scan = tauri::async_runtime::block_on(execute_drive_storage_scan_test(
+            coordinator,
+            dir.path().to_string_lossy().into_owned(),
+            false,
+        ))
+        .unwrap();
+        assert_eq!(
+            (
+                scan.total_files_count,
+                scan.total_scanned_bytes,
+                scan.total_dirs_count
+            ),
+            (2, 8, 2)
+        );
+        assert!(!scan.is_partial);
+    }
+
+    #[test]
     fn storage_scanner_reports_partial_results_and_skipped_items() {
         let root = TempTestDir::new("storage_partial");
         let docs_dir = root.0.join("Docs");
@@ -8189,7 +9668,7 @@ mod tests {
         let coordinator = Arc::new(StorageScanCoordinator::new());
 
         // 1. Полное сканирование доступного каталога -> is_partial == false
-        let clean = tauri::async_runtime::block_on(execute_drive_storage_scan(
+        let clean = tauri::async_runtime::block_on(execute_drive_storage_scan_test(
             Arc::clone(&coordinator),
             docs_dir.to_string_lossy().to_string(),
             true,
@@ -8207,6 +9686,7 @@ mod tests {
 
         // 2. Прямая проверка фиксации недоступного/исчезнувшего каталога в scan_worker_loop
         let shared = ScanShared {
+            budget: IndexBudget::default(),
             folders: AtomicU64::new(0),
             excluded: AtomicU64::new(0),
             profiling: false,
@@ -8220,10 +9700,12 @@ mod tests {
             access_denied_dirs: AtomicU64::new(0),
             skipped_files: AtomicU64::new(0),
             skipped_samples: Mutex::new(Vec::new()),
+            issues: std::array::from_fn(|_| AtomicU64::new(0)),
+            issue_samples: std::array::from_fn(|_| Mutex::new(Vec::new())),
         };
         let token = AtomicBool::new(false);
         let missing_dir = root.0.join("DoesNotExistAnymore");
-        let _ = scan_worker_loop(&missing_dir, 1, &shared, &token);
+        let _ = scan_worker_loop(&missing_dir, 1, None, &shared, &token);
         assert_eq!(shared.skipped_dirs.load(Ordering::Relaxed), 1);
         assert!(!shared.skipped_samples.lock().unwrap().is_empty());
 
@@ -8262,11 +9744,13 @@ mod tests {
                 };
                 if let Ok(out) = status {
                     if out.status.success() && std::fs::read_dir(&denied_dir).is_err() {
-                        let partial = tauri::async_runtime::block_on(execute_drive_storage_scan(
-                            Arc::clone(&coordinator),
-                            root.0.to_string_lossy().to_string(),
-                            false,
-                        ))
+                        let partial = tauri::async_runtime::block_on(
+                            execute_drive_storage_scan_test(
+                                Arc::clone(&coordinator),
+                                root.0.to_string_lossy().to_string(),
+                                false,
+                            ),
+                        )
                         .expect(
                             "Parent scan with unreadable subdir should still return partial result",
                         );
@@ -8364,7 +9848,6 @@ mod tests {
         // 6. Заблокированный драйвер (HVCI / WinRing0) -> DriverBlocked без бесконечных перезапусков
         let mut wd_blocked = HwmonWatchdogState {
             initial_spawn_attempted: true,
-            last_stderr_line: Some("WinRing0 driver blocked by HVCI".to_string()),
             ..HwmonWatchdogState::default()
         };
         assert_eq!(
@@ -8414,6 +9897,13 @@ mod tests {
         );
         assert_eq!(wd_cap.status, HwmonStatus::Offline);
         assert!(wd_cap.auto_restarts_exhausted);
+        assert!(
+            wd_cap
+                .last_error
+                .as_deref()
+                .unwrap()
+                .contains("Процесс службы датчиков не запущен")
+        );
         assert_eq!(
             evaluate_hwmon_watchdog_step(&mut wd_cap, false, None, base),
             HwmonWatchdogAction::Idle
@@ -8425,6 +9915,197 @@ mod tests {
             evaluate_hwmon_watchdog_step(&mut wd_cap, false, None, base),
             HwmonWatchdogAction::ExitThread
         );
+    }
+
+    #[test]
+    fn hwmon_generation_rejects_old_cache_replay_and_closed_stream() {
+        let base = Instant::now();
+        let mut wd = HwmonWatchdogState {
+            generation: 9,
+            ..Default::default()
+        };
+        let mut packet = HardwareTelemetry {
+            generation: 9,
+            protocol_version: 1,
+            sample_sequence: 1,
+            timestamp_ms: 10_000,
+            sidecar_online: true,
+            partial: true,
+            ..Default::default()
+        };
+        packet.gpus.push(GpuTelemetry {
+            load_percent: Some(0.0),
+            ..Default::default()
+        });
+        assert_eq!(
+            parse_hwmon_sample(&serde_json::to_string(&packet).unwrap())
+                .unwrap()
+                .gpus[0]
+                .load_percent,
+            Some(0.0)
+        );
+        assert_eq!(packet.cpu.package_temp_c, None);
+        assert!(valid_hwmon_observation(&wd, &packet, 10_050));
+        wd.last_sequence = packet.sample_sequence;
+        wd.last_timestamp_ms = packet.timestamp_ms;
+        accept_hwmon_sample(&mut wd, base);
+        let cache = Mutex::new(Some(packet.clone()));
+        assert!(hwmon_current_generation(&wd, &cache).is_some());
+        accept_hwmon_observed_sample(&mut wd, base + Duration::from_secs(4), 4_000);
+        assert!(compute_hwmon_staleness(&wd, true, base + Duration::from_secs(5)).0);
+        assert!(!valid_hwmon_observation(&wd, &packet, 10_050));
+        assert_eq!(
+            compute_hwmon_staleness(&wd, true, base + HWMON_STALE_THRESHOLD),
+            (true, Some(5000))
+        );
+        wd.stream_closed = true;
+        assert!(compute_hwmon_staleness(&wd, true, base).0);
+        assert!(matches!(
+            evaluate_hwmon_watchdog_step(&mut wd, true, None, base),
+            HwmonWatchdogAction::RestartAfterBackoff { .. }
+        ));
+        advance_hwmon_generation(&mut wd);
+        assert!(!accepts_hwmon_generation(&wd, 9));
+        assert!(hwmon_current_generation(&wd, &cache).is_none());
+        assert!(!valid_hwmon_observation(&wd, &packet, 15_000));
+        packet.timestamp_ms = 15_000;
+        assert!(valid_hwmon_observation(&wd, &packet, 15_000));
+        accept_hwmon_sample(&mut wd, base);
+        assert!(hwmon_current_generation(&wd, &cache).is_none());
+
+        packet.protocol_version = 2;
+        assert!(parse_hwmon_sample(&serde_json::to_string(&packet).unwrap()).is_none());
+        packet.protocol_version = 1;
+        packet.gpus = vec![GpuTelemetry::default(); 33];
+        assert!(parse_hwmon_sample(&serde_json::to_string(&packet).unwrap()).is_none());
+        assert_eq!(cpu_load_reading(0, 0.0), None);
+        assert_eq!(cpu_load_reading(1, 0.0), Some(0.0));
+        assert_eq!(cpu_load_reading(1, f32::NAN), None);
+    }
+
+    #[test]
+    fn hwmon_accepts_partial_snapshots_but_requires_a_valid_handshake() {
+        let mut packet = HardwareTelemetry {
+            sidecar_online: true,
+            timestamp_ms: 123,
+            protocol_version: 1,
+            sample_sequence: 1,
+            cpu: CpuTelemetry {
+                package_temp_unavailable: Some(CpuPackageUnavailable::PawnioNotInstalled),
+                ..CpuTelemetry::default()
+            },
+            gpus: vec![GpuTelemetry {
+                core_temp_c: Some(51.0),
+                ..GpuTelemetry::default()
+            }],
+            ..HardwareTelemetry::default()
+        };
+        let json = serde_json::to_string(&packet).unwrap();
+        let snapshot = parse_hwmon_sample(&json).unwrap();
+        assert_eq!(snapshot.cpu.package_temp_c, None);
+        assert!(matches!(
+            snapshot.cpu.package_temp_unavailable,
+            Some(CpuPackageUnavailable::PawnioNotInstalled)
+        ));
+        assert_eq!(snapshot.gpus[0].core_temp_c, Some(51.0));
+        assert!(parse_hwmon_sample("{ invalid").is_none());
+        assert!(parse_hwmon_sample("{\"timestamp_ms\":123}").is_none());
+        packet.sidecar_online = false;
+        assert!(parse_hwmon_sample(&serde_json::to_string(&packet).unwrap()).is_none());
+        let base = Instant::now();
+        let mut wd = HwmonWatchdogState {
+            status: HwmonStatus::Restarting,
+            last_spawn_at: Some(base),
+            malformed_sample: true,
+            ..HwmonWatchdogState::default()
+        };
+        assert_eq!(
+            evaluate_hwmon_watchdog_step(&mut wd, true, None, base + Duration::from_secs(1)),
+            HwmonWatchdogAction::Idle
+        );
+        assert!(matches!(
+            evaluate_hwmon_watchdog_step(&mut wd, true, None, base + HWMON_STARTUP_GRACE),
+            HwmonWatchdogAction::RestartAfterBackoff {
+                kill_hung_child: true,
+                ..
+            }
+        ));
+        assert_eq!(wd.last_failure.unwrap().stage, "startup_protocol");
+        assert!(accept_hwmon_sample(&mut wd, base + HWMON_STARTUP_GRACE));
+        assert_eq!(wd.status, HwmonStatus::Ready);
+        assert!(!wd.malformed_sample);
+    }
+
+    #[test]
+    fn hwmon_stops_on_missing_runtime_and_manual_restart_clears_the_previous_generation() {
+        let base = Instant::now();
+        let mut wd = HwmonWatchdogState {
+            generation: 4,
+            initial_spawn_attempted: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            evaluate_hwmon_watchdog_step(&mut wd, false, Some(Some(0x80008096u32 as i32)), base),
+            HwmonWatchdogAction::StopWithFailure {
+                driver_blocked: false,
+                ..
+            }
+        ));
+        assert_eq!(wd.restart_count, 0);
+        assert!(wd.last_error.as_deref().unwrap().contains("0x80008096"));
+        let old_generation = wd.generation;
+        let generation = begin_hwmon_manual_restart(&mut wd).unwrap();
+        assert!(!accepts_hwmon_generation(&wd, old_generation));
+        assert!(accepts_hwmon_generation(&wd, generation));
+        assert!(begin_hwmon_manual_restart(&mut wd).is_none());
+        assert_eq!(
+            evaluate_hwmon_watchdog_step(&mut wd, false, Some(Some(1)), base),
+            HwmonWatchdogAction::Idle
+        );
+        wd.manual_restart_in_progress = false;
+        assert!(accept_hwmon_sample(&mut wd, base));
+        assert_eq!(wd.status, HwmonStatus::Ready);
+        assert!(wd.last_error.is_none());
+    }
+
+    #[test]
+    fn hwmon_keeps_retry_budget_across_short_runs_and_recovers_after_stable_samples() {
+        let base = Instant::now();
+        let mut wd = HwmonWatchdogState {
+            initial_spawn_attempted: true,
+            ..Default::default()
+        };
+        for attempt in 1..=HWMON_MAX_AUTO_RESTARTS {
+            let tick = base + Duration::from_secs(u64::from(attempt - 1) * 2);
+            wd.ready_since = None;
+            accept_hwmon_sample(&mut wd, tick);
+            assert!(matches!(
+                evaluate_hwmon_watchdog_step(&mut wd, false, Some(Some(1)), tick),
+                HwmonWatchdogAction::RestartAfterBackoff { .. }
+            ));
+            assert_eq!(wd.restart_count, attempt);
+        }
+        wd.ready_since = None;
+        accept_hwmon_sample(&mut wd, base + Duration::from_secs(10));
+        assert!(matches!(
+            evaluate_hwmon_watchdog_step(
+                &mut wd,
+                false,
+                Some(Some(1)),
+                base + Duration::from_secs(11)
+            ),
+            HwmonWatchdogAction::StopWithFailure { .. }
+        ));
+        begin_hwmon_manual_restart(&mut wd).unwrap();
+        wd.manual_restart_in_progress = false;
+        wd.restart_count = 1;
+        let resume = base + Duration::from_secs(20);
+        accept_hwmon_sample(&mut wd, resume);
+        for seconds in 1..=HWMON_STABLE_RUN.as_secs() {
+            accept_hwmon_sample(&mut wd, resume + Duration::from_secs(seconds));
+        }
+        assert_eq!(wd.restart_count, 0);
+        assert_eq!(wd.status, HwmonStatus::Ready);
     }
 
     #[test]

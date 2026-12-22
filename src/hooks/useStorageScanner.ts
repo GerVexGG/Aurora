@@ -8,6 +8,8 @@ import {
 
 function volumeKey(path: string) { return path.trim().replace(/[\\/]+$/g, "").toUpperCase(); }
 
+export type ScanAttempt = { target: string; started: number; ended: number; status: "failed" | "cancelled"; detail?: string };
+
 export type StorageSortBy = "size" | "name";
 
 export interface ScanStats {
@@ -62,6 +64,8 @@ export function useStorageScanner(volume: string, options?: { isolateTimer?: boo
   const [scanStartedAt, setScanStartedAt] = useState<number | null>(null);
   const [scanTarget, setScanTarget] = useState("");
   const [scanCancelled, setScanCancelled] = useState(false);
+  const [attempts, setAttempts] = useState<ScanAttempt[]>([]);
+  const scanAttempt = attempts.find(attempt => volumeKey(attempt.target) === volumeKey(scannedDrive)) ?? null;
   const [isCancellingScan, setIsCancellingScan] = useState(false);
   const [scanError, setScanError] = useState<string | null>(null);
 
@@ -104,8 +108,10 @@ export function useStorageScanner(volume: string, options?: { isolateTimer?: boo
       const reqId = ++scanRequestIdRef.current;
       scanning.current = true;
       setIsScanning(true);
-      setScanStartedAt(Date.now());
+      const startTime = Date.now();
+      setScanStartedAt(startTime);
       setScanTarget(pathToScan);
+      setSnapshots(previous => previous.filter(scan => volumeKey(scan.target_path) !== volumeKey(pathToScan)));
       setScanCancelled(false);
       setScanError(null);
 
@@ -116,13 +122,18 @@ export function useStorageScanner(volume: string, options?: { isolateTimer?: boo
         if (scanRequestIdRef.current !== reqId) {
           return;
         }
+        setAttempts(previous => previous.filter(attempt => volumeKey(attempt.target) !== volumeKey(pathToScan)));
         setSnapshots(previous => [
           res, ...previous.filter(scan => volumeKey(scan.target_path) !== volumeKey(res.target_path)),
         ].slice(0, 2));
       } catch (err) {
         if (scanRequestIdRef.current !== reqId) return;
         const msg = String(err);
-        if (msg.includes("SCAN_CANCELLED")) {
+        const cancelled = msg.includes("SCAN_CANCELLED");
+        const attempt: ScanAttempt = { target: pathToScan, started: startTime, ended: Date.now(),
+          status: cancelled ? "cancelled" : "failed", detail: cancelled ? undefined : msg };
+        setAttempts(previous => [attempt, ...previous.filter(entry => volumeKey(entry.target) !== volumeKey(pathToScan))].slice(0, 2));
+        if (cancelled) {
           setScanCancelled(true);
           return;
         }
@@ -146,12 +157,6 @@ export function useStorageScanner(volume: string, options?: { isolateTimer?: boo
     setScanError(null);
     try {
       await invoke("cancel_storage_scan", { scanId: null });
-      if (scanning.current) {
-        scanRequestIdRef.current += 1;
-        scanning.current = false;
-        setIsScanning(false);
-        setScanCancelled(true);
-      }
       return true;
     } catch (err) {
       console.error("Ошибка отмены сканирования диска:", err);
@@ -242,6 +247,7 @@ export function useStorageScanner(volume: string, options?: { isolateTimer?: boo
     scanStartedAt,
     scanTarget,
     scanCancelled,
+    scanAttempt,
     setAvailableDrives,
     selectedDriveOrPath: scannedDrive,
     scanResult: storageData,

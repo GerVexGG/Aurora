@@ -1,5 +1,13 @@
 export type SensorState = "normal" | "warning" | "unavailable" | "stale";
 
+export type CpuPackageUnavailable =
+  | "pawnio_not_installed"
+  | "pawnio_access_denied"
+  | "pawnio_blocked"
+  | "pawnio_device_unavailable"
+  | "sensor_no_reading"
+  | "unknown";
+
 interface SensorCheck {
   name: string;
   value: number | null | undefined;
@@ -11,20 +19,23 @@ interface SensorCheck {
 }
 
 export function cpuPackageUnavailableReason({
-  sample, online, driverBlocked, hvciConfigured, elevated,
+  sample, online, driverBlocked, reason,
 }: {
   sample: boolean;
   online: boolean;
   driverBlocked: boolean;
-  hvciConfigured: boolean;
-  elevated: boolean;
+  reason?: CpuPackageUnavailable | null;
 }) {
   if (driverBlocked) return "Windows заблокировала драйвер датчиков";
   if (!sample) return "Ожидание аппаратной телеметрии";
   if (!online) return "Служба датчиков недоступна";
-  if (hvciConfigured) return "Датчик пакета недоступен. Целостность памяти (HVCI) включена в настройках Windows";
-  if (!elevated) return "Нет показания датчика пакета в текущем сеансе Windows";
-  return "Датчик пакета не вернул достоверное показание";
+  switch (reason) {
+    case "pawnio_not_installed": return "Драйвер PawnIO не установлен.";
+    case "pawnio_access_denied": return "Windows отказала текущему процессу в доступе к PawnIO.";
+    case "pawnio_blocked": return "Windows заблокировала загрузку драйвера PawnIO.";
+    case "pawnio_device_unavailable": return "Устройство PawnIO недоступно.";
+    default: return "Датчик пакета не вернул достоверное показание.";
+  }
 }
 
 export function summarizeSensors(checks: readonly SensorCheck[]) {

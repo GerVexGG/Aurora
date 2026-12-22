@@ -1,5 +1,5 @@
-export type WorkspaceTab = "dashboard" | "startup" | "storage" | "hardware" | "cleanup" |
-  "power" | "processes" | "network" | "drop" | "scripts" | "settings";
+export type WorkspaceTab = "dashboard" | "services" | "apps" | "startup" | "storage" | "hardware" | "diagnostics" | "cleanup" |
+  "power" | "processes" | "network" | "drop" | "scripts" | "toolbox" | "settings" | "operations" | "history";
 
 export interface StorageLocation {
   volume: string;

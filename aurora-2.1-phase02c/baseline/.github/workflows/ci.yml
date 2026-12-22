@@ -1,0 +1,76 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [master, main, "fix/**", "feat/aurora-2"]
+  pull_request:
+    branches: [master, main]
+
+jobs:
+  verify-windows:
+    name: Build & Test (Windows x64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Rust cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Audit npm dependencies
+        run: npm audit --audit-level=high
+
+      - name: Publish C# hardware telemetry sidecar (win-x64)
+        run: npm run build:sidecar
+
+      - name: Smoke test hardware sidecar protocol
+        shell: pwsh
+        run: ./hwmon-sidecar/smoke.ps1
+
+      - name: Run frontend unit tests
+        run: npm run test
+
+      - name: Run TypeScript check and Vite production build
+        run: npm run build
+
+      - name: Check Rust formatting
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+
+      - name: Check Rust compilation
+        run: cargo check --manifest-path src-tauri/Cargo.toml --locked
+
+      - name: Static analysis
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked
+
+      - name: Run Rust library unit tests (excluding bare-metal hardware probes)
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib --locked
+
+      - name: Verify Rust dependencies
+        run: |
+          cargo install cargo-audit --version 0.23.0 --locked
+          cargo audit --file src-tauri/Cargo.lock --target-arch x86_64 --target-os windows
+
+      - name: Build Windows binary for verification
+        run: cargo build --manifest-path src-tauri/Cargo.toml --locked

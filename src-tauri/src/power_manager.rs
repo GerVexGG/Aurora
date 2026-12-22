@@ -1,9 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::process::Stdio;
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "windows")]
@@ -17,7 +18,6 @@ const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 
 const MAX_TIMER_SECONDS: u64 = 315_360_000; // Максимум Windows shutdown /t (10 лет)
-const LEGACY_SLEEP_TASK_NAME: &str = "NexusPC_SleepTimer";
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -49,6 +49,12 @@ pub struct PersistedPowerTimer {
     pub worker_pid: Option<u32>,
     #[serde(default)]
     pub worker_start_time: Option<u64>,
+    #[serde(default)]
+    owned_worker: bool,
+    #[serde(default)]
+    staged_worker: bool,
+    #[serde(default)]
+    deadline_tick_ms: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -64,8 +70,11 @@ pub struct PowerTimerState {
 }
 
 impl PersistedPowerTimer {
-    fn to_public_state(&self, now_ms: u64) -> PowerTimerState {
-        let diff_ms = self.end_time_ms.saturating_sub(now_ms);
+    fn to_public_state(&self, now_ms: u64, tick_ms: u64) -> PowerTimerState {
+        let diff_ms = self.deadline_tick_ms.map_or_else(
+            || self.end_time_ms.saturating_sub(now_ms),
+            |deadline| deadline.saturating_sub(tick_ms),
+        );
         let remaining_seconds = if diff_ms == 0 {
             0
         } else {
@@ -84,15 +93,31 @@ impl PersistedPowerTimer {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum WorkerStatus {
+    Running,
+    Finished,
+    Unavailable,
+}
+
+pub struct PendingWorker {
+    pid: u32,
+    creation_ticks: u64,
+    arm: Box<dyn FnOnce() -> Result<(), String>>,
+}
+
 pub trait PowerSystemOps: Send + Sync {
     fn now_ms(&self) -> u64;
-    fn os_boot_time_ms(&self) -> Option<u64>;
-    fn schedule_shutdown(&self, seconds: u64, restart: bool) -> Result<(), String>;
-    fn abort_shutdown(&self, strict_missing_ok: bool) -> Result<(), String>;
-    fn spawn_sleep_worker(&self, seconds: u64) -> Result<(u32, Option<u64>), String>;
-    fn is_worker_alive(&self, pid: u32, expected_start_time: Option<u64>) -> bool;
-    fn terminate_worker(&self, pid: u32, expected_start_time: Option<u64>) -> Result<(), String>;
-    fn cleanup_legacy_tasks(&self);
+    fn tick_ms(&self) -> u64;
+    fn spawn_worker(
+        &self,
+        seconds: u64,
+        action: PowerTimerAction,
+        marker: &str,
+        operation_lock: &Path,
+    ) -> Result<PendingWorker, String>;
+    fn worker_status(&self, pid: u32, expected_start_time: Option<u64>) -> WorkerStatus;
+    fn terminate_worker(&self, record: &PersistedPowerTimer) -> Result<(), String>;
     fn execute_immediate(&self, action: &str) -> Result<(), String>;
 }
 
@@ -100,7 +125,7 @@ pub struct WindowsPowerOps;
 
 impl WindowsPowerOps {
     fn run_command(program: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
-        let mut cmd = Command::new(program);
+        let mut cmd = crate::windows_host::system_command(program);
         cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -113,12 +138,14 @@ impl WindowsPowerOps {
 
 #[cfg(target_os = "windows")]
 mod win_proc_ffi {
+    use super::WorkerStatus;
     use std::ffi::c_void;
 
     pub type Handle = *mut c_void;
     pub const PROCESS_TERMINATE: u32 = 0x0001;
     pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     pub const STILL_ACTIVE: u32 = 259;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
 
     #[repr(C)]
     #[derive(Copy, Clone, Default)]
@@ -155,11 +182,7 @@ mod win_proc_ffi {
         ) -> i32;
         pub fn GetExitCodeProcess(handle: Handle, exit_code: *mut u32) -> i32;
         pub fn GetTickCount64() -> u64;
-    }
-
-    pub fn filetime_to_unix_secs(ft: FILETIME) -> u64 {
-        let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
-        (ticks / 10_000_000).saturating_sub(11_644_473_600)
+        pub fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
     }
 
     pub fn query_process_start_time_by_handle(handle: Handle) -> Option<u64> {
@@ -179,54 +202,52 @@ mod win_proc_ffi {
         if ok == 0 {
             None
         } else {
-            Some(filetime_to_unix_secs(creation))
+            Some((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
         }
     }
 
-    pub fn query_process_start_time_pid(pid: u32) -> Option<u64> {
+    pub fn worker_status(pid: u32, expected_start_time: Option<u64>) -> WorkerStatus {
         let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if raw.is_null() {
-            return None;
-        }
-        let handle = ScopedHandle(raw);
-        query_process_start_time_by_handle(handle.0)
-    }
-
-    pub fn is_pid_alive_with_start(pid: u32, expected_start_time: Option<u64>) -> bool {
-        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-        if raw.is_null() {
-            return false;
+            return if std::io::Error::last_os_error().raw_os_error() == Some(87) {
+                WorkerStatus::Finished
+            } else {
+                WorkerStatus::Unavailable
+            };
         }
         let handle = ScopedHandle(raw);
         let mut exit_code: u32 = 0;
-        if unsafe { GetExitCodeProcess(handle.0, &mut exit_code as *mut u32) } == 0
-            || exit_code != STILL_ACTIVE
-        {
-            return false;
+        if unsafe { GetExitCodeProcess(handle.0, &mut exit_code as *mut u32) } == 0 {
+            return WorkerStatus::Unavailable;
         }
-        if let Some(expected) = expected_start_time {
-            if let Some(actual) = query_process_start_time_by_handle(handle.0) {
-                if actual != expected {
-                    return false;
-                }
-            }
+        if exit_code != STILL_ACTIVE {
+            return WorkerStatus::Finished;
         }
-        true
+        match (
+            expected_start_time,
+            query_process_start_time_by_handle(handle.0),
+        ) {
+            (Some(expected), Some(actual)) if expected == actual => WorkerStatus::Running,
+            (Some(_), Some(_)) => WorkerStatus::Finished,
+            _ => WorkerStatus::Unavailable,
+        }
     }
 
     pub fn terminate_pid_with_start(
         pid: u32,
         expected_start_time: Option<u64>,
+        expected_command: &str,
     ) -> Result<(), String> {
         let raw = unsafe {
             OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,
                 0,
                 pid,
             )
         };
         if raw.is_null() {
-            if !is_pid_alive_with_start(pid, expected_start_time) {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(87) {
                 return Ok(());
             }
             return Err(format!(
@@ -243,13 +264,35 @@ mod win_proc_ffi {
             return Ok(());
         }
 
-        if let Some(expected) = expected_start_time {
-            if let Some(actual) = query_process_start_time_by_handle(handle.0) {
-                if actual != expected {
-                    // PID уже переиспользован другим процессом, исходный таймер завершился
-                    return Ok(());
-                }
-            }
+        if expected_start_time.is_none()
+            || query_process_start_time_by_handle(handle.0) != expected_start_time
+        {
+            return Err("Идентичность процесса таймера не подтверждена".into());
+        }
+
+        let expected_exe = crate::windows_host::system_path("powershell")
+            .ok_or("Системный Windows PowerShell недоступен")?;
+        let reported_exe = crate::win_process_ffi::query_handle_image_path(handle.0);
+        if !reported_exe.is_some_and(|path| {
+            path.eq_ignore_ascii_case(&expected_exe.to_string_lossy().replace('/', "\\"))
+        }) {
+            return Err("Процесс по этому PID не принадлежит таймеру AURORA".into());
+        }
+        let mut snapshot = sysinfo::System::new();
+        let key = sysinfo::Pid::from_u32(pid);
+        snapshot.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::Some(&[key]),
+            true,
+            sysinfo::ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::Always),
+        );
+        let matches = snapshot.process(key).is_some_and(|process| {
+            let args = process.cmd();
+            args.len() >= 3
+                && args[args.len() - 2] == "-Command"
+                && args[args.len() - 1] == expected_command
+        });
+        if !matches {
+            return Err("Команда запущенного процесса не совпадает с таймером AURORA".into());
         }
 
         let term_ok = unsafe { TerminateProcess(handle.0, 1) };
@@ -266,8 +309,52 @@ mod win_proc_ffi {
             ));
         }
 
+        if unsafe { WaitForSingleObject(handle.0, 1500) } != 0 {
+            return Err("Остановка фонового таймера ещё не подтверждена".into());
+        }
         Ok(())
     }
+}
+
+fn worker_command(
+    seconds: u64,
+    action: PowerTimerAction,
+    marker: &str,
+    staged: bool,
+) -> Result<String, String> {
+    if marker.len() != 26
+        || !marker
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    {
+        return Err("Некорректная метка фонового таймера".into());
+    }
+    let (program, args) = match action {
+        PowerTimerAction::Shutdown => ("shutdown", "/s /t 0"),
+        PowerTimerAction::Restart => ("shutdown", "/r /t 0"),
+        PowerTimerAction::Sleep => ("rundll32", "powrprof.dll,SetSuspendState 0,1,0"),
+    };
+    #[cfg(windows)]
+    let image = crate::windows_host::system_path(program)
+        .ok_or_else(|| "Системная утилита питания недоступна".to_string())?;
+    #[cfg(not(windows))]
+    let image = PathBuf::from(program);
+    let quoted = image.to_string_lossy().replace('\'', "''");
+    let gate = if staged {
+        "$ErrorActionPreference = 'Stop'; if ([Console]::Read() -ne 65) { exit 1 }; "
+    } else {
+        ""
+    };
+    // Hold the same first-byte file lock as the manager until process exit.
+    // A cancel that owns the lock cannot race a worker submitting the action.
+    let commit = if staged {
+        "$commit = [IO.File]::Open($env:AURORA_POWER_LOCK, 'Open', 'ReadWrite', 'ReadWrite'); $budget = [Diagnostics.Stopwatch]::StartNew(); while ($true) { try { $commit.Lock(0, 1); break } catch [IO.IOException] { if ($budget.ElapsedMilliseconds -ge 10000) { exit 2 }; Start-Sleep -Milliseconds 40 } }; "
+    } else {
+        ""
+    };
+    Ok(format!(
+        "{gate}Start-Sleep -Seconds {seconds}; {commit}Start-Process -FilePath '{quoted}' -ArgumentList '{args}' -WindowStyle Hidden # AURORA {marker}"
+    ))
 }
 
 impl PowerSystemOps for WindowsPowerOps {
@@ -278,68 +365,26 @@ impl PowerSystemOps for WindowsPowerOps {
             .unwrap_or(0)
     }
 
-    fn os_boot_time_ms(&self) -> Option<u64> {
-        #[cfg(target_os = "windows")]
+    fn tick_ms(&self) -> u64 {
+        #[cfg(windows)]
         {
-            let uptime_ms = unsafe { win_proc_ffi::GetTickCount64() };
-            let now = self.now_ms();
-            return Some(now.saturating_sub(uptime_ms));
+            unsafe { win_proc_ffi::GetTickCount64() }
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(windows))]
         {
-            None
+            0
         }
     }
 
-    fn schedule_shutdown(&self, seconds: u64, restart: bool) -> Result<(), String> {
-        let mode_flag = if restart { "/r" } else { "/s" };
-        let sec_arg = seconds.to_string();
-        let output = Self::run_command("shutdown", &[mode_flag, "/t", &sec_arg])
-            .map_err(|e| format!("Не удалось запустить системный shutdown: {e}"))?;
-
-        if output.status.success() {
-            Ok(())
-        } else {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            let detail = if !stderr.is_empty() { stderr } else { stdout };
-            Err(if detail.is_empty() {
-                format!(
-                    "Команда shutdown завершилась с кодом {:?}",
-                    output.status.code()
-                )
-            } else {
-                detail
-            })
-        }
-    }
-
-    fn abort_shutdown(&self, _strict_missing_ok: bool) -> Result<(), String> {
-        let output = Self::run_command("shutdown", &["/a"])
-            .map_err(|e| format!("Не удалось вызвать отмену выключения: {e}"))?;
-        // 1116 = ERROR_NO_SHUTDOWN_IN_PROGRESS
-        if output.status.success() || output.status.code() == Some(1116) {
-            Ok(())
-        } else {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            Err(if stderr.is_empty() {
-                format!(
-                    "Не удалось отменить системный таймер (код {:?})",
-                    output.status.code()
-                )
-            } else {
-                stderr
-            })
-        }
-    }
-
-    fn spawn_sleep_worker(&self, seconds: u64) -> Result<(u32, Option<u64>), String> {
-        // Независимый detached PowerShell-воркер: переживает закрытие/выход NEXUS,
-        // не требует прав администратора и не оставляет бесхозных задач в Task Scheduler.
-        let script = format!(
-            "Start-Sleep -Seconds {seconds}; Start-Process -FilePath 'rundll32.exe' -ArgumentList 'powrprof.dll,SetSuspendState 0,1,0' -WindowStyle Hidden"
-        );
-        let mut cmd = Command::new("powershell.exe");
+    fn spawn_worker(
+        &self,
+        seconds: u64,
+        action: PowerTimerAction,
+        marker: &str,
+        operation_lock: &Path,
+    ) -> Result<PendingWorker, String> {
+        let script = worker_command(seconds, action, marker, true)?;
+        let mut cmd = crate::windows_host::system_command("powershell.exe");
         cmd.args([
             "-NoLogo",
             "-NoProfile",
@@ -349,56 +394,76 @@ impl PowerSystemOps for WindowsPowerOps {
             "-Command",
             &script,
         ])
-        .stdin(Stdio::null())
+        .env("AURORA_POWER_LOCK", operation_lock)
+        .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
         #[cfg(target_os = "windows")]
         cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
 
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("Не удалось запустить системный таймер сна: {e}"))?;
         let pid = child.id();
 
-        #[cfg(target_os = "windows")]
-        let start_time = win_proc_ffi::query_process_start_time_pid(pid);
-        #[cfg(not(target_os = "windows"))]
-        let start_time = None;
-
-        drop(child);
-        Ok((pid, start_time))
+        #[cfg(windows)]
+        let start_time = {
+            use std::os::windows::io::AsRawHandle;
+            win_proc_ffi::query_process_start_time_by_handle(child.as_raw_handle())
+        };
+        #[cfg(not(windows))]
+        let start_time: Option<u64> = None;
+        let Some(start_time) = start_time else {
+            let _ = child.kill();
+            return Err("Не удалось подтвердить идентичность процесса таймера".into());
+        };
+        let mut gate = child
+            .stdin
+            .take()
+            .ok_or("Нет канала подтверждения таймера")?;
+        Ok(PendingWorker {
+            pid,
+            creation_ticks: start_time,
+            arm: Box::new(move || {
+                use std::io::Write;
+                gate.write_all(b"A")
+                    .map_err(|e| format!("Таймер не получил подтверждение: {e}"))
+            }),
+        })
     }
 
-    fn is_worker_alive(&self, pid: u32, expected_start_time: Option<u64>) -> bool {
+    fn worker_status(&self, pid: u32, expected_start_time: Option<u64>) -> WorkerStatus {
         #[cfg(target_os = "windows")]
         {
-            win_proc_ffi::is_pid_alive_with_start(pid, expected_start_time)
+            win_proc_ffi::worker_status(pid, expected_start_time)
         }
         #[cfg(not(target_os = "windows"))]
         {
             let _ = (pid, expected_start_time);
-            false
+            WorkerStatus::Unavailable
         }
     }
 
-    fn terminate_worker(&self, pid: u32, expected_start_time: Option<u64>) -> Result<(), String> {
-        #[cfg(target_os = "windows")]
+    fn terminate_worker(&self, record: &PersistedPowerTimer) -> Result<(), String> {
+        #[cfg(windows)]
         {
-            win_proc_ffi::terminate_pid_with_start(pid, expected_start_time)
+            let pid = record
+                .worker_pid
+                .ok_or("Фоновый процесс таймера не записан")?;
+            let proof = worker_command(
+                record.total_seconds,
+                record.action,
+                &record.timer_id,
+                record.staged_worker,
+            )?;
+            win_proc_ffi::terminate_pid_with_start(pid, record.worker_start_time, &proof)
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(windows))]
         {
-            let _ = (pid, expected_start_time);
+            let _ = record;
             Ok(())
         }
-    }
-
-    fn cleanup_legacy_tasks(&self) {
-        let _ = Self::run_command(
-            "schtasks",
-            &["/Delete", "/TN", LEGACY_SLEEP_TASK_NAME, "/F"],
-        );
     }
 
     fn execute_immediate(&self, action: &str) -> Result<(), String> {
@@ -441,8 +506,6 @@ pub fn default_timer_state_path() -> PathBuf {
 pub struct PowerTimerManager {
     state_path: PathBuf,
     ops: Arc<dyn PowerSystemOps>,
-    guard: Mutex<Option<PersistedPowerTimer>>,
-    seq: AtomicU64,
 }
 
 impl PowerTimerManager {
@@ -451,120 +514,106 @@ impl PowerTimerManager {
     }
 
     pub fn with_path_and_ops(state_path: PathBuf, ops: Arc<dyn PowerSystemOps>) -> Self {
-        let initial = Self::load_persisted(&state_path);
-        let mgr = Self {
-            state_path,
-            ops,
-            guard: Mutex::new(initial),
-            seq: AtomicU64::new(1),
-        };
-        let _ = mgr.get_state();
-        mgr
+        Self { state_path, ops }
     }
 
-    fn load_persisted(path: &Path) -> Option<PersistedPowerTimer> {
-        let raw = fs::read_to_string(path).ok()?;
-        serde_json::from_str::<PersistedPowerTimer>(&raw).ok()
+    fn lock_path(&self) -> PathBuf {
+        self.state_path.with_extension("lock")
+    }
+
+    fn guard(&self) -> Result<fs::File, String> {
+        let parent = self
+            .state_path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Не удалось открыть каталог таймера: {e}"))?;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.lock_path())
+            .map_err(|e| format!("Не удалось открыть блокировку таймера: {e}"))?;
+        file.try_lock()
+            .map_err(|e| format!("Таймер сейчас проверяет другой экземпляр AURORA: {e}"))?;
+        Ok(file)
+    }
+
+    fn load_persisted(&self) -> Result<Option<PersistedPowerTimer>, String> {
+        use std::io::Read;
+        let file = match fs::File::open(&self.state_path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("Не удалось прочитать состояние таймера: {error}")),
+        };
+        let mut bytes = Vec::new();
+        file.take(4097)
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        if bytes.len() > 4096 {
+            return Err("Файл состояния таймера превышает допустимый размер".into());
+        }
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|e| format!("Состояние таймера повреждено: {e}"))
     }
 
     fn write_persisted(&self, record: &PersistedPowerTimer) -> Result<(), String> {
-        if let Some(parent) = self.state_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("Не удалось создать каталог состояния таймера: {e}"))?;
-            }
-        }
-        let body = serde_json::to_string_pretty(record)
-            .map_err(|e| format!("Не удалось сериализовать таймер питания: {e}"))?;
-        let tmp_path = self.state_path.with_extension("json.tmp");
-        fs::write(&tmp_path, &body)
-            .map_err(|e| format!("Не удалось записать временный файл таймера: {e}"))?;
-        if let Err(rename_err) = fs::rename(&tmp_path, &self.state_path) {
-            let _ = fs::remove_file(&tmp_path);
-            fs::write(&self.state_path, body)
-                .map_err(|e| format!("Не удалось сохранить таймер ({rename_err}; {e})"))?;
-        }
-        Ok(())
+        let bytes = serde_json::to_vec(record).map_err(|e| e.to_string())?;
+        crate::aurora_core::atomic_file(&self.state_path, &bytes, true)
+            .map_err(|e| format!("Не удалось сохранить таймер: {e}"))
     }
 
-    fn remove_persisted_file(&self) {
-        if self.state_path.exists() {
-            let _ = fs::remove_file(&self.state_path);
+    fn remove_persisted_file(&self) -> Result<(), String> {
+        match fs::remove_file(&self.state_path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!(
+                "Процесс таймера остановлен, но запись состояния не удалена: {error}"
+            )),
         }
     }
 
-    fn timer_is_stale_or_dead(&self, record: &PersistedPowerTimer, now_ms: u64) -> bool {
-        if now_ms >= record.end_time_ms {
-            return true;
-        }
-        if let Some(boot_ms) = self.ops.os_boot_time_ms() {
-            if record.start_time_ms.saturating_add(5_000) < boot_ms {
-                return true;
+    fn worker_status(&self, record: &PersistedPowerTimer) -> WorkerStatus {
+        match (
+            record.owned_worker,
+            record.worker_pid,
+            record.worker_start_time,
+        ) {
+            (true, Some(pid), Some(creation)) if pid != 0 && creation != 0 => {
+                self.ops.worker_status(pid, Some(creation))
             }
+            _ => WorkerStatus::Unavailable,
         }
-        if record.action == PowerTimerAction::Sleep {
-            if let Some(pid) = record.worker_pid {
-                if !self.ops.is_worker_alive(pid, record.worker_start_time) {
-                    return true;
-                }
-            } else {
-                return true;
-            }
-        }
-        false
     }
 
-    fn cancel_locked(&self, slot: &mut Option<PersistedPowerTimer>) -> Result<(), String> {
-        let active = slot
-            .clone()
-            .or_else(|| Self::load_persisted(&self.state_path));
-
-        if let Some(ref timer) = active {
-            if let Some(pid) = timer.worker_pid {
-                self.ops.terminate_worker(pid, timer.worker_start_time)?;
-            }
+    fn cancel_locked(&self) -> Result<bool, String> {
+        let Some(timer) = self.load_persisted()? else {
+            return Ok(false);
+        };
+        match self.worker_status(&timer) {
+            WorkerStatus::Finished => { self.remove_persisted_file()?; return Ok(false); }
+            WorkerStatus::Running => self.ops.terminate_worker(&timer)?,
+            WorkerStatus::Unavailable => return Err("Нельзя подтвердить владельца таймера. Запись сохранена; новое действие не запущено.".into()),
         }
-
-        self.ops.abort_shutdown(true)?;
-        self.ops.cleanup_legacy_tasks();
-
-        *slot = None;
-        self.remove_persisted_file();
-        Ok(())
+        self.remove_persisted_file()?;
+        Ok(true)
     }
 
     pub fn get_state(&self) -> Result<Option<PowerTimerState>, String> {
-        let mut slot = self
-            .guard
-            .lock()
-            .map_err(|_| "Хранилище таймера питания заблокировано".to_string())?;
-
-        let record = slot
-            .clone()
-            .or_else(|| Self::load_persisted(&self.state_path));
-
-        let Some(rec) = record else {
+        let _guard = self.guard()?;
+        let Some(record) = self.load_persisted()? else {
             return Ok(None);
         };
-
-        let now_ms = self.ops.now_ms();
-        if self.timer_is_stale_or_dead(&rec, now_ms) {
-            if rec.action == PowerTimerAction::Sleep && now_ms >= rec.end_time_ms {
-                if let Some(pid) = rec.worker_pid {
-                    // На случай если воркер подвис после наступления времени сна — аккуратно подчищаем
-                    if now_ms >= rec.end_time_ms.saturating_add(15_000) {
-                        let _ = self.ops.terminate_worker(pid, rec.worker_start_time);
-                    }
-                }
-            }
-            *slot = None;
-            self.remove_persisted_file();
+        if self.worker_status(&record) == WorkerStatus::Finished {
+            self.remove_persisted_file()?;
             return Ok(None);
         }
-
-        let public = rec.to_public_state(now_ms);
-        *slot = Some(rec);
-        Ok(Some(public))
+        Ok(Some(
+            record.to_public_state(self.ops.now_ms(), self.ops.tick_ms()),
+        ))
     }
 
     pub fn schedule_timer(
@@ -572,92 +621,58 @@ impl PowerTimerManager {
         seconds: u64,
         action: PowerTimerAction,
     ) -> Result<PowerTimerState, String> {
-        if seconds == 0 {
-            return Err("Время таймера должно быть больше 0 секунд".to_string());
-        }
-        if seconds > MAX_TIMER_SECONDS {
+        if !(1..=MAX_TIMER_SECONDS).contains(&seconds) {
             return Err(format!(
-                "Время таймера превышает допустимый максимум Windows ({MAX_TIMER_SECONDS} сек)"
+                "Введите время таймера от 1 до {MAX_TIMER_SECONDS} сек."
             ));
         }
+        let _guard = self.guard()?;
+        self.cancel_locked()?;
 
-        let mut slot = self
-            .guard
-            .lock()
-            .map_err(|_| "Хранилище таймера питания заблокировано".to_string())?;
-
-        self.cancel_locked(&mut slot)?;
-
-        let (worker_pid, worker_start_time) = match action {
-            PowerTimerAction::Shutdown => {
-                self.ops.schedule_shutdown(seconds, false)?;
-                (None, None)
-            }
-            PowerTimerAction::Restart => {
-                self.ops.schedule_shutdown(seconds, true)?;
-                (None, None)
-            }
-            PowerTimerAction::Sleep => {
-                let (pid, start_time) = self.ops.spawn_sleep_worker(seconds)?;
-                (Some(pid), start_time)
-            }
-        };
-
-        let start_time_ms = self.ops.now_ms();
-        let end_time_ms = start_time_ms.saturating_add(seconds.saturating_mul(1000));
-        let timer_id = format!(
-            "pwr-{}-{}",
-            start_time_ms,
-            self.seq.fetch_add(1, Ordering::Relaxed)
-        );
-
+        let timer_id = crate::drop_server::generate_secure_token()?;
+        let start = self.ops.now_ms();
+        let tick = self.ops.tick_ms();
+        let worker = self
+            .ops
+            .spawn_worker(seconds, action, &timer_id, &self.lock_path())?;
+        let duration = seconds * 1000;
         let record = PersistedPowerTimer {
             timer_id,
             action,
-            start_time_ms,
-            end_time_ms,
+            start_time_ms: start,
+            end_time_ms: start.saturating_add(duration),
             total_seconds: seconds,
-            worker_pid,
-            worker_start_time,
+            worker_pid: Some(worker.pid),
+            worker_start_time: Some(worker.creation_ticks),
+            owned_worker: true,
+            staged_worker: true,
+            deadline_tick_ms: Some(tick.saturating_add(duration)),
         };
-
-        if let Err(err) = self.write_persisted(&record) {
-            if let Some(pid) = worker_pid {
-                let _ = self.ops.terminate_worker(pid, worker_start_time);
-            }
-            if matches!(
-                action,
-                PowerTimerAction::Shutdown | PowerTimerAction::Restart
-            ) {
-                let _ = self.ops.abort_shutdown(true);
-            }
-            return Err(err);
-        }
-
-        let public = record.to_public_state(start_time_ms);
-        *slot = Some(record);
-        Ok(public)
+        // Before publication, dropping the unarmed worker closes its stdin.
+        // If the application exits in this interval, the worker receives EOF and exits.
+        self.write_persisted(&record)?;
+        (worker.arm)()?;
+        Ok(record.to_public_state(start, tick))
     }
 
     pub fn cancel_timer(&self) -> Result<(), String> {
-        let mut slot = self
-            .guard
-            .lock()
-            .map_err(|_| "Хранилище таймера питания заблокировано".to_string())?;
-        self.cancel_locked(&mut slot)
+        let _guard = self.guard()?;
+        if self.cancel_locked()? {
+            Ok(())
+        } else {
+            Err("Действующий таймер не найден. Подтверждённой отмены не было.".into())
+        }
     }
 
     pub fn execute_immediate_action(&self, action: &str) -> Result<(), String> {
         let normalized = action.trim().to_ascii_lowercase();
         match normalized.as_str() {
             "shutdown" | "restart" | "sleep" => {
-                self.cancel_timer()?;
+                let _guard = self.guard()?;
+                self.cancel_locked()?;
                 self.ops.execute_immediate(&normalized)
             }
-            "lock" => {
-                // Блокировка экрана не должна неожиданно отменять запланированное действие питания.
-                self.ops.execute_immediate("lock")
-            }
+            "lock" => self.ops.execute_immediate("lock"),
             _ => Err("Неизвестное действие питания".to_string()),
         }
     }
@@ -667,30 +682,34 @@ impl PowerTimerManager {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     struct MockPowerOps {
         now: AtomicU64,
-        boot_ms: u64,
+        tick: AtomicU64,
         next_pid: AtomicU64,
         calls: Mutex<Vec<String>>,
-        alive_workers: Mutex<HashSet<u32>>,
-        fail_abort: Mutex<bool>,
+        alive_workers: Arc<Mutex<HashSet<u32>>>,
+        fail_terminate: Mutex<bool>,
+        obstruct_publish: Mutex<Option<PathBuf>>,
     }
 
     impl MockPowerOps {
         fn new(initial_now_ms: u64) -> Self {
             Self {
                 now: AtomicU64::new(initial_now_ms),
-                boot_ms: initial_now_ms.saturating_sub(100_000),
+                tick: AtomicU64::new(100_000),
                 next_pid: AtomicU64::new(40_000),
                 calls: Mutex::new(Vec::new()),
-                alive_workers: Mutex::new(HashSet::new()),
-                fail_abort: Mutex::new(false),
+                alive_workers: Arc::new(Mutex::new(HashSet::new())),
+                fail_terminate: Mutex::new(false),
+                obstruct_publish: Mutex::new(None),
             }
         }
 
         fn advance_ms(&self, delta_ms: u64) {
             self.now.fetch_add(delta_ms, Ordering::SeqCst);
+            self.tick.fetch_add(delta_ms, Ordering::SeqCst);
         }
 
         fn take_calls(&self) -> Vec<String> {
@@ -704,61 +723,55 @@ mod tests {
             self.now.load(Ordering::SeqCst)
         }
 
-        fn os_boot_time_ms(&self) -> Option<u64> {
-            Some(self.boot_ms)
+        fn tick_ms(&self) -> u64 {
+            self.tick.load(Ordering::SeqCst)
         }
 
-        fn schedule_shutdown(&self, seconds: u64, restart: bool) -> Result<(), String> {
-            self.calls
-                .lock()
-                .unwrap()
-                .push(format!("schedule_shutdown({seconds}, restart={restart})"));
-            Ok(())
-        }
-
-        fn abort_shutdown(&self, _strict_missing_ok: bool) -> Result<(), String> {
-            self.calls
-                .lock()
-                .unwrap()
-                .push("abort_shutdown".to_string());
-            if *self.fail_abort.lock().unwrap() {
-                return Err("mock abort failure".to_string());
-            }
-            Ok(())
-        }
-
-        fn spawn_sleep_worker(&self, seconds: u64) -> Result<(u32, Option<u64>), String> {
-            let pid = self.next_pid.fetch_add(1, Ordering::SeqCst) as u32;
-            self.alive_workers.lock().unwrap().insert(pid);
-            self.calls
-                .lock()
-                .unwrap()
-                .push(format!("spawn_sleep_worker({seconds}) -> {pid}"));
-            Ok((pid, Some(1_700_000_000)))
-        }
-
-        fn is_worker_alive(&self, pid: u32, _expected_start_time: Option<u64>) -> bool {
-            self.alive_workers.lock().unwrap().contains(&pid)
-        }
-
-        fn terminate_worker(
+        fn spawn_worker(
             &self,
-            pid: u32,
-            _expected_start_time: Option<u64>,
-        ) -> Result<(), String> {
+            seconds: u64,
+            action: PowerTimerAction,
+            _marker: &str,
+            _operation_lock: &Path,
+        ) -> Result<PendingWorker, String> {
+            let pid = self.next_pid.fetch_add(1, Ordering::SeqCst) as u32;
+            if let Some(path) = self.obstruct_publish.lock().unwrap().take() {
+                fs::create_dir(path).unwrap();
+            }
+            let alive = self.alive_workers.clone();
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("spawn_worker({seconds}, {action:?}) -> {pid}"));
+            Ok(PendingWorker {
+                pid,
+                creation_ticks: 1_700_000_000,
+                arm: Box::new(move || {
+                    alive.lock().unwrap().insert(pid);
+                    Ok(())
+                }),
+            })
+        }
+
+        fn worker_status(&self, pid: u32, _expected_start_time: Option<u64>) -> WorkerStatus {
+            if self.alive_workers.lock().unwrap().contains(&pid) {
+                WorkerStatus::Running
+            } else {
+                WorkerStatus::Finished
+            }
+        }
+
+        fn terminate_worker(&self, record: &PersistedPowerTimer) -> Result<(), String> {
+            let pid = record.worker_pid.unwrap();
+            if *self.fail_terminate.lock().unwrap() {
+                return Err("mock terminate failure".into());
+            }
             self.alive_workers.lock().unwrap().remove(&pid);
             self.calls
                 .lock()
                 .unwrap()
                 .push(format!("terminate_worker({pid})"));
             Ok(())
-        }
-
-        fn cleanup_legacy_tasks(&self) {
-            self.calls
-                .lock()
-                .unwrap()
-                .push("cleanup_legacy_tasks".to_string());
         }
 
         fn execute_immediate(&self, action: &str) -> Result<(), String> {
@@ -833,16 +846,23 @@ mod tests {
         let restart_state = mgr2.schedule_timer(300, PowerTimerAction::Restart).unwrap();
         assert_eq!(restart_state.action, PowerTimerAction::Restart);
         assert!(restart_state.restart);
-        assert!(!ops.is_worker_alive(sleep_pid, Some(1_700_000_000)));
+        assert_eq!(
+            ops.worker_status(sleep_pid, Some(1_700_000_000)),
+            WorkerStatus::Finished
+        );
         let calls = ops.take_calls();
         assert!(calls.contains(&format!("terminate_worker({sleep_pid})")));
-        assert!(calls.contains(&"schedule_shutdown(300, restart=true)".to_string()));
+        assert!(
+            calls
+                .iter()
+                .any(|call| call.starts_with("spawn_worker(300, Restart)"))
+        );
 
         // 4. Отмена сбоем не должна очищать состояние при неудаче системной отмены
-        *ops.fail_abort.lock().unwrap() = true;
+        *ops.fail_terminate.lock().unwrap() = true;
         assert!(mgr2.cancel_timer().is_err());
         assert!(mgr2.get_state().unwrap().is_some());
-        *ops.fail_abort.lock().unwrap() = false;
+        *ops.fail_terminate.lock().unwrap() = false;
 
         // 5. Успешная отмена очищает и память, и файл
         mgr2.cancel_timer().unwrap();
@@ -852,9 +872,43 @@ mod tests {
         // 6. Истёкший таймер автоматически очищается при чтении/старте
         let _ = mgr2.schedule_timer(30, PowerTimerAction::Shutdown).unwrap();
         ops.advance_ms(31_000);
+        ops.alive_workers.lock().unwrap().clear();
         let mgr3 = PowerTimerManager::with_path_and_ops(path.clone(), ops.clone());
         assert!(mgr3.get_state().unwrap().is_none());
+        assert!(mgr3.cancel_timer().is_err());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn power_timer_keeps_ownership_across_clock_jumps_and_instances() {
+        let dir = TempStateDir::new("clock");
+        let path = dir.0.join("power_timer.json");
+        let ops = Arc::new(MockPowerOps::new(1_700_000_000_000));
+        let a = PowerTimerManager::with_path_and_ops(path.clone(), ops.clone());
+        let b = PowerTimerManager::with_path_and_ops(path, ops.clone());
+        let first = a.schedule_timer(60, PowerTimerAction::Sleep).unwrap();
+        for now in [0, 9_000_000_000_000] {
+            ops.now.store(now, Ordering::SeqCst);
+            assert_eq!(b.get_state().unwrap().unwrap().timer_id, first.timer_id);
+            assert_eq!(b.get_state().unwrap().unwrap().remaining_seconds, 60);
+        }
+        let guard = a.guard().unwrap();
+        assert!(b.schedule_timer(61, PowerTimerAction::Restart).is_err());
+        assert_eq!(ops.alive_workers.lock().unwrap().len(), 1);
+        drop(guard);
+        b.schedule_timer(61, PowerTimerAction::Restart).unwrap();
+        assert_eq!(ops.alive_workers.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn power_timer_never_arms_when_publication_fails() {
+        let dir = TempStateDir::new("write_failure");
+        let path = dir.0.join("power_timer.json");
+        let ops = Arc::new(MockPowerOps::new(1_700_000_000_000));
+        *ops.obstruct_publish.lock().unwrap() = Some(path.clone());
+        let manager = PowerTimerManager::with_path_and_ops(path, ops.clone());
+        assert!(manager.schedule_timer(60, PowerTimerAction::Sleep).is_err());
+        assert!(ops.alive_workers.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -878,7 +932,11 @@ mod tests {
         // Немедленный сон отменяет конфликтующее расписание выключения/перезагрузки
         mgr.execute_immediate_action("sleep").unwrap();
         let sleep_calls = ops.take_calls();
-        assert!(sleep_calls.contains(&"abort_shutdown".to_string()));
+        assert!(
+            sleep_calls
+                .iter()
+                .any(|call| call.starts_with("terminate_worker("))
+        );
         assert!(sleep_calls.contains(&"execute_immediate(sleep)".to_string()));
         assert!(mgr.get_state().unwrap().is_none());
 
@@ -896,7 +954,11 @@ mod tests {
         let _ = ops.take_calls();
         mgr.execute_immediate_action("restart").unwrap();
         let restart_calls = ops.take_calls();
-        assert!(restart_calls.contains(&"abort_shutdown".to_string()));
+        assert!(
+            restart_calls
+                .iter()
+                .any(|call| call.starts_with("terminate_worker("))
+        );
         assert!(restart_calls.contains(&"execute_immediate(restart)".to_string()));
         assert!(mgr.get_state().unwrap().is_none());
     }

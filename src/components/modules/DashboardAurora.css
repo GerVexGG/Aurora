@@ -26,7 +26,7 @@
   z-index: -1;
   pointer-events: none;
   inset: -22px -16px -11px 15%;
-  background: linear-gradient(90deg, #0a1329, #09122650 56%, #0a102431), url("/aurora-sky.webp") center 34% / cover;
+  background: linear-gradient(90deg, #0a1329, #09122650 56%, #0a102431), url("../../../public/aurora-sky.webp") center 34% / cover;
   mask-image: linear-gradient(to bottom, #000 40%, transparent 100%), linear-gradient(90deg, transparent, #000 47%);
   mask-composite: intersect;
 }

@@ -24,6 +24,10 @@ import {
   type FlattenedProcessRow, type ProcessNodeStats, type ProcessTreeMode,
 } from "../../lib/processTree";
 import type { NexusController } from "../../hooks/useNexusController";
+import { exactKey, exactProcess, type ProcessPane } from "../../lib/processIntelligence";
+import { ProcessHistoryPanel } from "./ProcessHistoryPanel";
+import { ProcessLoadPanel } from "./ProcessLoadPanel";
+import { ComparePanel, RecordingsPanel } from "./ProcessRecordings";
 import "./ProcessModule.css";
 
 const PROTECTED_NAMES = new Set([
@@ -95,7 +99,7 @@ function isProtectedProcess(process: Pick<ProcessItem, "pid" | "name"> & { exe_p
 
 function processActionBlock(process: ProcessItem, busy: boolean): string | undefined {
   if (isProtectedProcess(process)) return "Процесс защищён";
-  if (process.start_time <= 0) return "Недоступно время запуска для проверки PID";
+  if (!process.creation_filetime) return "Точное время запуска недоступно для проверки PID";
   return busy ? "Выполняется другая операция" : undefined;
 }
 
@@ -108,8 +112,8 @@ function formatRam(mb: number): string {
   return `${mb.toFixed(mb >= 10 ? 0 : 1)} МБ`;
 }
 
-function countLabel(value: number): string {
-  return value > 0 ? processNumber.format(value) : "Н/Д";
+function countLabel(value: number | null | undefined): string {
+  return value == null ? "Н/Д" : processNumber.format(value);
 }
 
 function formatProcessRuntime(process: ProcessItem): string {
@@ -120,7 +124,7 @@ function processColumnText(process: ProcessItem, column: Exclude<ProcessSortKey,
   switch (column) {
     case "name": return process.name;
     case "pid": return process.pid;
-    case "memory": return process.memory_mb > 0 ? formatRam(process.memory_mb) : "Н/Д";
+    case "memory": return formatRam(process.memory_mb);
     case "runtime": return formatProcessRuntime(process);
     case "threads": return countLabel(process.thread_count);
     case "handles": return countLabel(process.handle_count);
@@ -443,9 +447,9 @@ const ProcessGrid = memo(function ProcessGrid({
                 </div>
                 {columns.slice(1).map(([column]) => {
                   if (column === "cpu") return <span key={column} role="gridcell"
-                    className={process.cpu_usage >= 10 ? "process-cpu process-high-cpu" : "process-cpu"}
-                    style={{ "--cpu-load": Math.min(1, Math.max(0, process.cpu_usage / 100)) } as CSSProperties}>
-                    {finished ? "—" : process.cpu_usage.toFixed(1) + "%"}
+                    className={(process.cpu_usage ?? 0) >= 10 ? "process-cpu process-high-cpu" : "process-cpu"}
+                    style={{ "--cpu-load": Math.min(1, Math.max(0, (process.cpu_usage ?? 0) / 100)) } as CSSProperties}>
+                    {finished ? "—" : process.cpu_usage == null ? "Н/Д" : process.cpu_usage.toFixed(1) + "%"}
                   </span>;
                   if (column === "disk") {
                     const io = finished ? null : processIoDisplay(process);
@@ -471,8 +475,12 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
 
 function ProcessInspector({
   selected, disappeared, details, detailError, stats, labels, paused, startTimeText, actionBusy, focusTarget,
-  onHide, onOpenPath, onCopyPath, onCopyCommand, onPause, onKill, onMenu,
+  onHide, onServices, onOpenPath, onCopyPath, onCopyCommand, onPause, onKill, onMenu,
+  history, showHistory, toggleHistory,
 }: {
+  history: ReactNode;
+  showHistory: boolean;
+  toggleHistory: (show: boolean) => void;
   selected: ProcessItem | null;
   disappeared: boolean;
   details: ProcessDetails | null;
@@ -484,6 +492,7 @@ function ProcessInspector({
   actionBusy: boolean;
   focusTarget: React.RefObject<HTMLElement | null>;
   onHide: () => void;
+  onServices: (pid:number) => void;
   onOpenPath: (process: ProcessItem) => void;
   onCopyPath: (process: ProcessItem) => void;
   onCopyCommand: (command: string) => void;
@@ -491,6 +500,12 @@ function ProcessInspector({
   onKill: (process: ProcessItem, tree: boolean) => void;
   onMenu: (process: ProcessItem, x: number, y: number) => void;
 }) {
+  if (!selected && showHistory && history) {
+    return <aside className="nexus-panel process-inspector" aria-label="История ресурсов">
+      <div className="process-inspector-head"><h2>История ресурсов</h2><button className="process-icon-button" aria-label="Закрыть" onClick={onHide}><X size={16} /></button></div>
+      <div className="process-inspector-body">{history}</div>
+    </aside>;
+  }
   if (!selected) {
     return (
       <aside className="nexus-panel process-inspector process-inspector--empty" aria-label="Свойства процесса">
@@ -507,11 +522,11 @@ function ProcessInspector({
   const fileSource = !selected.exe_path && details?.exe_path ? { ...selected, exe_path: details.exe_path } : selected;
   const ppid = details?.parent_pid;
   const io = processIoDisplay(selected);
-  const resource = (value: number) => `${value.toFixed(1)}%`;
+  const resource = (value: number | null) => value == null ? "Н/Д" : `${value.toFixed(1)}%`;
   const actionBlock = processActionBlock(selected, actionBusy);
 
   return (
-    <aside ref={focusTarget} tabIndex={-1} className="nexus-panel process-inspector" aria-label="Свойства процесса">
+    <aside ref={focusTarget} tabIndex={-1} className="nexus-panel process-inspector process-inspector--tabbed" aria-label="Свойства процесса">
       <div className="process-inspector-head">
         <div className="flex min-w-0 items-center gap-2.5">
           <ProcessIcon process={selected} />
@@ -522,9 +537,14 @@ function ProcessInspector({
         </div>
         <button type="button" className="process-icon-button" title="Снять выделение" aria-label="Снять выделение" onClick={onHide}><X size={16} /></button>
       </div>
+      <div className="process-segment process-inspector-tabs" role="group" aria-label="Вкладки инспектора">
+        <button type="button" aria-pressed={!showHistory} onClick={() => toggleHistory(false)}>Свойства</button>
+        <button type="button" aria-pressed={showHistory} onClick={() => toggleHistory(true)}>История ресурсов</button>
+      </div>
       <div className="process-inspector-body">
+        {showHistory ? history : <>
         {protectedProcess && <p className="process-protection"><Shield size={13} /> Системные действия заблокированы</p>}
-        {!protectedProcess && selected.start_time <= 0 && (
+        {!protectedProcess && !selected.creation_filetime && (
           <p className="process-protection"><Shield size={13} /> Действия недоступны без времени запуска</p>
         )}
         <section className="process-inspector-section">
@@ -538,7 +558,7 @@ function ProcessInspector({
               <span title={io.reason || undefined}>{io.separate}</span>
               {io.reason && <small className="block text-[var(--nexus-muted)]">{io.reason}</small>}
             </Field>
-            <Field label="Виртуальная память">{details && details.virtual_memory_mb > 0 ? formatRam(details.virtual_memory_mb) : "Н/Д"}</Field>
+            <Field label="Виртуальная память">{details ? formatRam(details.virtual_memory_mb) : "Н/Д"}</Field>
           </dl>
         </section>
         <section className="process-inspector-section">
@@ -582,6 +602,7 @@ function ProcessInspector({
               <code className="process-code">{details.working_dir || "Н/Д"}</code>
               <p className="process-detail-label">Командная строка</p>
               <code className="process-code">{details.command_line || "Н/Д"}</code>
+              {details.inspection_note && <p className="process-muted">{details.inspection_note}</p>}
               {details.command_line && (
                 <button className="nexus-button mt-2" type="button" onClick={() => onCopyCommand(details.command_line)}>
                   <Copy size={14} /> Копировать команду
@@ -590,8 +611,10 @@ function ProcessInspector({
             </>
           )}
         </section>
+        </>}
       </div>
       <div className="process-inspector-actions">
+        {selected && <button type="button" className="nexus-button" onClick={()=>onServices(selected.pid)}>Службы PID</button>}
         <button type="button" disabled={Boolean(actionBlock)} title={actionBlock} className="nexus-button" onClick={() => onPause(selected)}>
           {paused ? <Play size={14} /> : <Pause size={14} />} {paused ? "Возобновить" : "Приостановить"}
         </button>
@@ -688,6 +711,8 @@ export function ProcessModule({ c }: { c: NexusController }) {
     handleProcessSuspendToggle, handleProcessKill, handleProcessSort, processSortKey, processSortDesc,
     showProcessNotice,
   } = c;
+  const [historyTab, setHistoryTab] = useState<{ key: string | null; show: boolean }>();
+  const [analysisRecord, setAnalysisRecord] = useState<string>();
   const [view, setView] = useWorkspaceState<ProcessTreeMode | "list">("process.view", "applications");
   const tree = view !== "list";
   const [preferences, setPreferences] = useState(readColumns);
@@ -711,6 +736,7 @@ export function ProcessModule({ c }: { c: NexusController }) {
   const [detailsState, setDetailsState] = useState<{ key: string; data?: ProcessDetails; error?: string } | null>(null);
   const [pendingKill, setPendingKill] = useState<{ process: ProcessItem; tree: boolean; targets: ProcessTargetIdentity[] } | null>(null);
   const inspector = useRef<HTMLElement>(null);
+  const lastHistoryIdentity = useRef<{ key: string; target: ReturnType<typeof exactProcess> } | null>(null);
   const shouldFocusInspector = useRef(false);
 
   const [orderRevision, setOrderRevision] = useState(0);
@@ -771,11 +797,12 @@ export function ProcessModule({ c }: { c: NexusController }) {
   const detailPid = selected?.pid;
   const detailName = selected?.name;
   const detailStart = selected?.start_time;
+  const detailCreation = selected?.creation_filetime;
   const detailPath = selected?.exe_path;
   useEffect(() => {
     if (!selectedProcessKey || detailPid === undefined || detailStart === undefined || detailName === undefined) return;
     let alive = true;
-    const target = { pid: detailPid, name: detailName, start_time: detailStart, exe_path: detailPath || undefined };
+    const target = { pid: detailPid, name: detailName, start_time: detailStart, creation_filetime: detailCreation, exe_path: detailPath || undefined };
     invoke<ProcessDetails>("get_process_details", { target }).then((data) => {
       if (alive) setDetailsState({ key: selectedProcessKey, data });
     }).catch((error) => {
@@ -836,7 +863,7 @@ export function ProcessModule({ c }: { c: NexusController }) {
       setProcessError(`В ветке есть защищённый процесс ${protectedChild.name} (PID ${protectedChild.pid}).`);
       return;
     }
-    const unverified = targets.find(({ start_time }) => start_time <= 0);
+    const unverified = targets.find(target => !target.creation_filetime);
     if (unverified) {
       setProcessError(`Время запуска ${unverified.name} (PID ${unverified.pid}) недоступно для проверки.`);
       return;
@@ -848,7 +875,7 @@ export function ProcessModule({ c }: { c: NexusController }) {
   const menuBlock = menuProcess && processActionBlock(menuProcess, processActionBusy);
   const branchMember = menuProcess && !menuBlock && realStats?.get(menuProcess.pid)?.subtreeTargets
     .find(target => target.pid !== menuProcess.pid && activeIdentities.has(getProcessIdentityKey(target)) &&
-      (isProtectedProcess(target) || target.start_time <= 0));
+      (isProtectedProcess(target) || !target.creation_filetime));
   const treeBlock = menuBlock || (branchMember
     ? `В ветке есть защищённый или непроверяемый процесс ${branchMember.name} (PID ${branchMember.pid})` : undefined);
   const pathBlock = menuProcess?.exe_path ? undefined : "Путь к исполняемому файлу недоступен";
@@ -857,7 +884,7 @@ export function ProcessModule({ c }: { c: NexusController }) {
   const displayedStats = liveStats && liveStats.subtreeTargets.reduce((stats, target) => {
     const member = activeIdentities.get(getProcessIdentityKey(target));
     if (member) {
-      stats.subtreeCpu += member.cpu_usage;
+      stats.subtreeCpu += member.cpu_usage ?? 0;
       stats.subtreeMemoryMb += member.memory_mb;
     }
     return stats;
@@ -868,6 +895,16 @@ export function ProcessModule({ c }: { c: NexusController }) {
     handleProcessSort(key);
   };
   const detailsCurrent = detailsState?.key === selectedProcessKey ? detailsState : null;
+  const { processPane, processGroup, processHistoryRequest } = c;
+  const selectedExact = selected ? exactProcess(selected) : null;
+  if (selected && selectedProcessKey) lastHistoryIdentity.current = { key: selectedProcessKey, target: selectedExact };
+  const lastExact = lastHistoryIdentity.current?.key === selectedProcessKey ? lastHistoryIdentity.current?.target : null;
+  const historyTarget = processHistoryRequest?.target ?? selectedExact ?? lastExact ?? null;
+  const historyOpen = historyTab?.key === selectedProcessKey ? historyTab?.show ?? false : Boolean(processHistoryRequest);
+  const historicalInspector = processHistoryRequest && (selectedProcessKey === null || processHistoryRequest.recording)
+    ? processHistoryRequest : null;
+  const refreshList = () => { void fetchProcesses(); };
+  const panes: [ProcessPane, string][] = [["processes", "Процессы"], ["background", "Фоновая нагрузка"], ["recordings", "Записи"], ["compare", "Сравнение"]];
 
   return (
     <div className="avs-module process-surface">
@@ -877,11 +914,27 @@ export function ProcessModule({ c }: { c: NexusController }) {
         actions={
           <div className="process-summary">
             <span className="process-total">{processNumber.format(processes.length)} процессов</span>
-            {c.metricsReady && <span className="process-total">ЦП системы {c.metrics.cpu_usage.toFixed(1)}%</span>}
+            {c.metricsReady && c.metrics.cpu_usage != null && <span className="process-total">ЦП системы {c.metrics.cpu_usage.toFixed(1)}%</span>}
           </div>
         }
       />
 
+      <div className="process-segment pi-nav" role="group" aria-label="Разделы диспетчера процессов">
+        {panes.map(([key, label]) => <button key={key} type="button" aria-pressed={processPane === key} onClick={() => {
+          closeMenu();
+          c.setProcessPane(key);
+          if (key === "recordings" || key === "compare") refreshList();
+        }}>{label}</button>)}
+      </div>
+      {processPane === "background" && <ProcessLoadPanel key={analysisRecord ?? "live"} visible={c.windowVisible} active={c.windowVisible && processAutoRefresh}
+        initialRecord={analysisRecord} open={(row, record) => {
+          setHistoryTab(undefined);
+          c.openProcessHistory(row.id, row.name, record);
+        }} />}
+      {processPane === "recordings" && <RecordingsPanel visible={c.windowVisible} processes={processes} group={processGroup} refreshProcesses={refreshList}
+        analyze={id => { setAnalysisRecord(id); c.setProcessPane("background"); }} />}
+      {processPane === "compare" && <ComparePanel visible={c.windowVisible} processes={processes} group={processGroup} refreshProcesses={refreshList} />}
+      <div className="pi-process-main" hidden={processPane !== "processes"}>
       <div className="process-toolbar">
         <div className="process-segment" role="group" aria-label="Режим отображения">
           <button type="button" aria-pressed={view === "applications"} onClick={() => switchView("applications")} title="Приложения, запущенные из оболочки, показаны отдельно">Приложения</button>
@@ -929,7 +982,7 @@ export function ProcessModule({ c }: { c: NexusController }) {
           </div>
         )}
         <div className="process-toolbar-group">
-          <button type="button" className="process-icon-button" disabled={processLoading} onClick={() => void fetchProcesses().then(() => { setRankedLabels(labels); setOrderRevision(value => value + 1); })} title="Обновить и пересортировать" aria-label="Обновить список">
+          <button type="button" className="process-icon-button" disabled={processLoading} onClick={() => void fetchProcesses(true).then(() => { setRankedLabels(labels); setOrderRevision(value => value + 1); })} title="Обновить и пересортировать" aria-label="Обновить список">
             <RefreshCw size={16} className={processLoading ? "motion-safe:animate-spin" : ""} />
           </button>
           <button type="button" className="nexus-button process-auto" aria-pressed={processAutoRefresh} onClick={() => setProcessAutoRefresh((previous) => !previous)}>
@@ -946,7 +999,7 @@ export function ProcessModule({ c }: { c: NexusController }) {
       )}
       {processNotice && <p role="status" className="process-feedback">{processNotice}</p>}
 
-      <div className="process-workspace" data-inspecting={selectedProcessKey !== null}>
+      <div className="process-workspace" data-inspecting={selectedProcessKey !== null || historicalInspector !== null}>
         <ProcessGrid
           rows={rows}
           snapshot={snapshot}
@@ -973,6 +1026,10 @@ export function ProcessModule({ c }: { c: NexusController }) {
         />
         {selectedProcessKey !== null && <ProcessInspector
           selected={selected}
+          history={processPane === "processes" && historyOpen ? <ProcessHistoryPanel key={historyTarget ? exactKey(historyTarget) : selectedProcessKey}
+            target={historyTarget} recording={processHistoryRequest?.recording} visible={c.windowVisible} polling={c.windowVisible && processAutoRefresh} /> : null}
+          showHistory={historyOpen}
+          toggleHistory={show => setHistoryTab({ key: selectedProcessKey, show })}
           disappeared={selectedProcessKey !== null && !selected}
           details={detailsCurrent?.data ?? null}
           detailError={detailsCurrent?.error ?? null}
@@ -983,6 +1040,7 @@ export function ProcessModule({ c }: { c: NexusController }) {
           actionBusy={processActionBusy}
           focusTarget={inspector}
           onHide={() => selectProcess(null)}
+          onServices={(pid)=>c.openService({pid})}
           onOpenPath={handleProcessOpenLocation}
           onCopyPath={handleProcessCopyPath}
           onCopyCommand={(command) => void copyTextToClipboard(command)
@@ -992,6 +1050,18 @@ export function ProcessModule({ c }: { c: NexusController }) {
           onKill={requestKill}
           onMenu={handleProcessContextMenu}
         />}
+        {processPane === "processes" && historicalInspector && <aside className="nexus-panel process-inspector" aria-label="Инспектор · История ресурсов">
+          <div className="process-inspector-head">
+            <h2>История ресурсов</h2>
+            <button type="button" className="process-icon-button" onClick={() => selectProcess(null)} aria-label="Закрыть"><X size={16} /></button>
+          </div>
+          <div className="process-inspector-body">
+            <ProcessHistoryPanel key={exactKey(historicalInspector.target) + (historicalInspector.recording ?? "")}
+              target={historicalInspector.target} title={historicalInspector.name} recording={historicalInspector.recording}
+              visible={c.windowVisible} polling={c.windowVisible && processAutoRefresh} />
+          </div>
+        </aside>}
+      </div>
       </div>
 
       {processMenu && menuProcess && (

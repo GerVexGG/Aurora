@@ -1,5 +1,6 @@
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct SmartDiskMetrics {
+    pub nvme: Option<NvmeHealth>,
     pub device_id: Option<u32>,
     pub serial_number: String,
     pub model: String,
@@ -11,8 +12,17 @@ pub struct SmartDiskMetrics {
     pub power_on_hours: Option<u64>,
     pub power_cycles: Option<u64>,
     pub temp_c: Option<u32>,
+    pub temperature_channels: Vec<crate::StorageTemperatureChannel>,
     pub tbw_tb: Option<f64>,
     pub read_tb: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NvmeHealth {
+    pub percentage_used: u32,
+    pub critical_warning: u8,
+    pub spare_threshold: u8,
+    pub media_errors: Option<u128>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -164,6 +174,7 @@ fn fallback_to_smart_metrics(fb: FallbackDiskRecord) -> SmartDiskMetrics {
         .filter(|w| w.is_finite() && (0.0..=100.0).contains(w))
         .map(|w| (100.0 - w).round() as u32);
     SmartDiskMetrics {
+        nvme: None,
         device_id: fb.device_id,
         serial_number: fb.serial_number.trim().to_string(),
         model: if fb.model.trim().is_empty() {
@@ -181,6 +192,7 @@ fn fallback_to_smart_metrics(fb: FallbackDiskRecord) -> SmartDiskMetrics {
         power_on_hours: fb.power_on_hours,
         power_cycles: fb.power_cycles,
         temp_c: fb.temp_c.filter(|&t| (1..120).contains(&t)),
+        temperature_channels: Vec::new(),
         tbw_tb: fb
             .bytes_written
             .filter(|&b| b > 0)
@@ -521,89 +533,128 @@ mod imp {
         tbw_tb: Option<f64>,
         power_cycles: Option<u64>,
         power_on_hours: Option<u64>,
-        media_errors: Option<u64>,
+        media_errors: Option<u128>,
+        spare_threshold: u8,
+        temperature_channels: Vec<crate::StorageTemperatureChannel>,
     }
 
-    fn query_nvme_health_log(handle: Handle) -> Option<NvmeSmartRaw> {
-        const LOG_OFFSET: usize = 8 + 40;
-        const LOG_LEN: usize = 512;
-
-        for prop_id in [
+    fn query_nvme_protocol(
+        handle: Handle,
+        data_type: u32,
+        request: u32,
+        length: usize,
+    ) -> Option<Vec<u8>> {
+        const HEADER: usize = 8 + 40;
+        for property in [
             STORAGE_ADAPTER_PROTOCOL_SPECIFIC_PROPERTY,
             STORAGE_DEVICE_PROTOCOL_SPECIFIC_PROPERTY,
         ] {
-            let mut buf = vec![0u8; LOG_OFFSET + LOG_LEN];
-            write_u32_le(&mut buf, 0, prop_id as u32);
-            write_u32_le(&mut buf, 4, 0); // PropertyStandardQuery
+            let mut buf = vec![0; HEADER + length];
+            write_u32_le(&mut buf, 0, property as u32);
             write_u32_le(&mut buf, 8, PROTOCOL_TYPE_NVME);
-            write_u32_le(&mut buf, 12, NVME_DATA_TYPE_LOG_PAGE);
-            write_u32_le(&mut buf, 16, NVME_LOG_PAGE_HEALTH_INFO);
-            write_u32_le(&mut buf, 20, 0);
-            write_u32_le(&mut buf, 24, 40); // sizeof(STORAGE_PROTOCOL_SPECIFIC_DATA)
-            write_u32_le(&mut buf, 28, LOG_LEN as u32);
-
-            let mut returned: u32 = 0;
+            write_u32_le(&mut buf, 12, data_type);
+            write_u32_le(&mut buf, 16, request);
+            write_u32_le(&mut buf, 24, 40);
+            write_u32_le(&mut buf, 28, length as u32);
+            let mut returned = 0;
             let ok = unsafe {
                 DeviceIoControl(
                     handle,
                     IOCTL_STORAGE_QUERY_PROPERTY,
-                    buf.as_ptr() as *const c_void,
+                    buf.as_ptr().cast(),
                     buf.len() as u32,
-                    buf.as_mut_ptr() as *mut c_void,
+                    buf.as_mut_ptr().cast(),
                     buf.len() as u32,
                     &mut returned,
                     std::ptr::null_mut(),
                 )
             };
-            if ok != 0 && (returned as usize) >= LOG_OFFSET + 176 {
-                let log = &buf[LOG_OFFSET..];
-                let critical_warning = log[0];
-                let temp_k = u16::from_le_bytes([log[1], log[2]]);
-                let temp_c = if (200..=393).contains(&temp_k) {
-                    Some((temp_k - 273) as u32)
-                } else {
-                    None
-                };
-                let available_spare = (log[3] as u32).min(100);
-                let percentage_used = log[5] as u32;
-
-                // NVMe spec: 1 Data Unit = 512,000 bytes (1000 * 512B blocks)
-                let read_units = read_u64_le(log, 32).unwrap_or(0);
-                let written_units = read_u64_le(log, 48).unwrap_or(0);
-                let read_tb = if read_units > 0 {
-                    Some((read_units as f64 * 512_000.0) / 1_000_000_000_000.0)
-                } else {
-                    None
-                };
-                let tbw_tb = if written_units > 0 {
-                    Some((written_units as f64 * 512_000.0) / 1_000_000_000_000.0)
-                } else {
-                    None
-                };
-                let power_cycles = read_u64_le(log, 112);
-                let power_on_hours = read_u64_le(log, 128);
-                let media_errors = read_u64_le(log, 160);
-
-                return Some(NvmeSmartRaw {
-                    critical_warning,
-                    temp_c,
-                    available_spare,
-                    percentage_used,
-                    read_tb,
-                    tbw_tb,
-                    power_cycles,
-                    power_on_hours,
-                    media_errors,
-                });
+            if ok == 0 || returned < HEADER as u32 {
+                continue;
+            }
+            let offset = usize::try_from(read_u32_le(&buf, 24)?)
+                .ok()?
+                .checked_add(8)?;
+            let actual = usize::try_from(read_u32_le(&buf, 28)?).ok()?;
+            if offset >= HEADER
+                && actual >= length
+                && offset.checked_add(length)? <= returned as usize
+                && let Some(data) = buf.get(offset..offset + length)
+            {
+                return Some(data.to_vec());
             }
         }
         None
     }
 
+    fn current_celsius(kelvin: u16) -> Option<u32> {
+        (274..393)
+            .contains(&kelvin)
+            .then(|| u32::from(kelvin - 273))
+    }
+
+    fn query_nvme_health_log(handle: Handle) -> Option<NvmeSmartRaw> {
+        use crate::StorageTemperatureChannel;
+        let log = query_nvme_protocol(
+            handle,
+            NVME_DATA_TYPE_LOG_PAGE,
+            NVME_LOG_PAGE_HEALTH_INFO,
+            512,
+        )?;
+        let read_temp = |bytes: &[u8], offset: usize| {
+            current_celsius(u16::from_le_bytes([bytes[offset], bytes[offset + 1]]))
+        };
+        let mut temperature_channels: Vec<_> = (0..8)
+            .filter_map(|slot| {
+                read_temp(&log, 200 + 2 * slot).map(|value| StorageTemperatureChannel {
+                    index: (slot + 1) as u32,
+                    name: format!("Temperature #{}", slot + 1),
+                    kind: "sensor".into(),
+                    temp_c: value as f32,
+                })
+            })
+            .collect();
+        // Identify Controller, CNS=1. WCTEMP and CCTEMP are static limits, in Kelvins.
+        if let Some(controller) = query_nvme_protocol(handle, 1, 1, 4096) {
+            for (offset, index, name, kind) in [
+                (266, 10, "Warning Temperature", "warning_limit"),
+                (268, 11, "Critical Temperature", "critical_limit"),
+            ] {
+                if let Some(value) = read_temp(&controller, offset) {
+                    temperature_channels.push(StorageTemperatureChannel {
+                        index,
+                        name: name.into(),
+                        kind: kind.into(),
+                        temp_c: value as f32,
+                    });
+                }
+            }
+        }
+        let read_units = read_u64_le(&log, 32).unwrap_or_default();
+        let written_units = read_u64_le(&log, 48).unwrap_or_default();
+        let tb = |units: u64| (units > 0).then(|| units as f64 * 512_000.0 / 1_000_000_000_000.0);
+        Some(NvmeSmartRaw {
+            critical_warning: log[0],
+            temp_c: read_temp(&log, 1),
+            available_spare: u32::from(log[3]).min(100),
+            percentage_used: u32::from(log[5]),
+            read_tb: tb(read_units),
+            tbw_tb: tb(written_units),
+            power_cycles: read_u64_le(&log, 112),
+            power_on_hours: read_u64_le(&log, 128),
+            media_errors: log
+                .get(160..176)
+                .and_then(|bytes| bytes.try_into().ok())
+                .map(u128::from_le_bytes),
+            spare_threshold: log[4],
+            temperature_channels,
+        })
+    }
+
     fn compute_nvme_health_label(
         health_percent: Option<u32>,
         critical_warning: u8,
-        media_errors: u64,
+        media_errors: u128,
     ) -> String {
         if critical_warning != 0 || media_errors > 0 {
             return "Внимание (S.M.A.R.T.)".to_string();
@@ -638,6 +689,12 @@ mod imp {
                 }
                 let health_pct = 100u32.saturating_sub(nvme.percentage_used.min(100));
                 results.push(SmartDiskMetrics {
+                    nvme: Some(super::NvmeHealth {
+                        percentage_used: nvme.percentage_used,
+                        critical_warning: nvme.critical_warning,
+                        spare_threshold: nvme.spare_threshold,
+                        media_errors: nvme.media_errors,
+                    }),
                     device_id: Some(index),
                     serial_number: desc.serial_number,
                     model,
@@ -653,11 +710,13 @@ mod imp {
                     power_on_hours: nvme.power_on_hours,
                     power_cycles: nvme.power_cycles,
                     temp_c: nvme.temp_c,
+                    temperature_channels: nvme.temperature_channels,
                     tbw_tb: nvme.tbw_tb,
                     read_tb: nvme.read_tb,
                 });
             } else {
                 results.push(SmartDiskMetrics {
+                    nvme: None,
                     device_id: Some(index),
                     serial_number: desc.serial_number,
                     model,
@@ -669,6 +728,7 @@ mod imp {
                     power_on_hours: None,
                     power_cycles: None,
                     temp_c: None,
+                    temperature_channels: Vec::new(),
                     tbw_tb: None,
                     read_tb: None,
                 });
@@ -755,6 +815,7 @@ mod tests {
     fn merge_enriches_incomplete_native_sata_and_preserves_native_nvme() {
         let native = vec![
             SmartDiskMetrics {
+                nvme: None,
                 device_id: Some(0),
                 serial_number: "NVME-001".to_string(),
                 model: "Samsung SSD 980 PRO 1TB".to_string(),
@@ -766,10 +827,12 @@ mod tests {
                 power_on_hours: Some(1200),
                 power_cycles: Some(85),
                 temp_c: Some(41),
+                temperature_channels: Vec::new(),
                 tbw_tb: Some(12.5),
                 read_tb: Some(19.2),
             },
             SmartDiskMetrics {
+                nvme: None,
                 device_id: Some(1),
                 serial_number: "SATA-002".to_string(),
                 model: "Crucial MX500 1TB".to_string(),
@@ -781,6 +844,7 @@ mod tests {
                 power_on_hours: None,
                 power_cycles: None,
                 temp_c: None,
+                temperature_channels: Vec::new(),
                 tbw_tb: None,
                 read_tb: None,
             },
@@ -843,6 +907,7 @@ mod tests {
     fn merge_keeps_two_identical_model_drives_distinct_and_does_not_invent_missing_wear() {
         let native = vec![
             SmartDiskMetrics {
+                nvme: None,
                 device_id: Some(1),
                 serial_number: "S4CZNF0N111111".to_string(),
                 model: "Samsung SSD 870 EVO 1TB".to_string(),
@@ -854,10 +919,12 @@ mod tests {
                 power_on_hours: None,
                 power_cycles: None,
                 temp_c: None,
+                temperature_channels: Vec::new(),
                 tbw_tb: None,
                 read_tb: None,
             },
             SmartDiskMetrics {
+                nvme: None,
                 device_id: Some(2),
                 serial_number: "S4CZNF0N222222".to_string(),
                 model: "Samsung SSD 870 EVO 1TB".to_string(),
@@ -869,6 +936,7 @@ mod tests {
                 power_on_hours: None,
                 power_cycles: None,
                 temp_c: None,
+                temperature_channels: Vec::new(),
                 tbw_tb: None,
                 read_tb: None,
             },

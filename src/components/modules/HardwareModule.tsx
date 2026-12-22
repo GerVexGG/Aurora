@@ -79,9 +79,7 @@ function formatSensor(
 function cpuMsrReason(hw: HardwareTelemetry | null, status: HwmonStatus): string {
   if (!hw) return "Ожидание данных";
   if (status === "driver_blocked") return "Windows заблокировала драйвер датчиков";
-  if (hw.cpu.hvci_enabled) return "Недоступно при включённой целостности памяти (HVCI)";
   if (!hw.sidecar_online) return "Служба датчиков недоступна";
-  if (!hw.is_admin) return "Могут требоваться права администратора";
   return "Недоступно";
 }
 
@@ -123,7 +121,7 @@ function buildRows(
 
   const packageReason = cpuPackageUnavailableReason({
     sample: !!hw, online: !!hw?.sidecar_online, driverBlocked: status === "driver_blocked",
-    hvciConfigured: !!hw?.cpu.hvci_enabled, elevated: !!hw?.is_admin,
+    reason: hw?.cpu.package_temp_unavailable,
   });
   push("cpu-package", "cpu", "Температура пакета CPU", hw?.cpu.package_temp_c, 1, "°C", packageReason);
   push(
@@ -190,24 +188,16 @@ function buildRows(
   push("ram-pct", "memory", "Загрузка памяти RAM", ramPct, 0, "%");
 
   hw?.storage_temps.forEach((disk, index) => {
-    push(
-      `disk-${index}-temp`,
-      "disk",
-      `${disk.name || `Накопитель #${index + 1}`} · Температура`,
-      disk.temp_c,
-      1,
-      "°C",
-      "Недоступно"
-    );
-    push(
-      `disk-${index}-used`,
-      "disk",
-      `${disk.name || `Накопитель #${index + 1}`} · Занято`,
-      disk.used_percent,
-      0,
-      "%",
-      "Недоступно"
-    );
+    const title = disk.name || "Накопитель #" + (index + 1);
+    const key = "disk-" + (disk.device_id ?? index);
+    const kind = disk.temperature_kind === "nvme_composite" ? "NVMe Composite Temperature" : "Текущая температура";
+    push(key + "-temp", "disk", title + " · " + kind, disk.temp_c, 1, "°C");
+    for (const channel of disk.temperature_channels ?? []) {
+      if (channel.kind === "sensor") {
+        push(key + "-sensor-" + channel.index, "disk", title + " · " + channel.name, channel.temp_c, 1, "°C");
+      }
+    }
+    push(key + "-used", "disk", title + " · Занято", disk.used_percent, 0, "%");
   });
 
   hw?.motherboard_temps.forEach((sensor, index) => {
@@ -302,7 +292,7 @@ export function HardwareModule({ c }: { c: NexusController }) {
   const sidecarStatus = restarting ? "Служба перезапускается"
     : driverBlocked ? "Доступ к драйверу ограничен"
     : telemetryStale ? "Показания устарели"
-    : sidecarOnline ? "Датчики подключены"
+    : sidecarOnline ? (hwData?.partial ? "Часть датчиков недоступна" : "Датчики подключены")
     : hwData ? "Доступны показания Windows" : "Ожидание датчиков";
   const canRestart = hwmonStatus.status === "offline" || restarting || driverBlocked || telemetryStale;
 
@@ -326,7 +316,7 @@ export function HardwareModule({ c }: { c: NexusController }) {
   const gpu = gpus[selectedGpuIdx] ?? gpus[0];
   const packageReason = cpuPackageUnavailableReason({
     sample: !!hwData, online: !!hwData?.sidecar_online, driverBlocked,
-    hvciConfigured: !!hwData?.cpu.hvci_enabled, elevated: !!hwData?.is_admin,
+    reason: hwData?.cpu.package_temp_unavailable,
   });
   const overview = summarizeSensors([
     { name: "Пакет CPU", value: hwData?.cpu.package_temp_c, limit: thresholds.cpu, direction: "maximum", unit: "°C", stale: telemetryStale, reason: packageReason },
@@ -422,7 +412,7 @@ export function HardwareModule({ c }: { c: NexusController }) {
   const spikes = useMemo(
     () =>
       [...history]
-        .sort((a, b) => Math.max(b.cpu_usage, b.top_process_cpu) - Math.max(a.cpu_usage, a.top_process_cpu))
+        .sort((a, b) => Math.max(b.cpu_usage ?? b.top_process_cpu, b.top_process_cpu) - Math.max(a.cpu_usage ?? a.top_process_cpu, a.top_process_cpu))
         .slice(0, 5),
     [history]
   );
@@ -607,9 +597,21 @@ export function HardwareModule({ c }: { c: NexusController }) {
               {hwData?.storage_temps.length ? (
                 <ul className="mt-1 divide-y divide-[var(--nexus-line)]">
                   {hwData.storage_temps.map((disk, index) => (
-                    <li key={`${disk.name}-${index}`} className="flex items-baseline justify-between gap-2 py-1.5 text-xs">
+                    <li key={`${disk.name}-${index}`} className="flex flex-wrap items-baseline justify-between gap-2 py-1.5 text-xs">
                       <span className="min-w-0 truncate text-[var(--nexus-text)]" title={disk.name}>{disk.name || "Накопитель"}</span>
-                      <span className="shrink-0 font-mono tabular-nums text-[var(--nexus-muted)]">{reading(disk.temp_c, 0, "°C") ?? "Нет данных"}</span>
+                      <span className="shrink-0 font-mono tabular-nums text-[var(--nexus-muted)]"
+                        title={[disk.temperature_kind === "nvme_composite" ? "NVMe Composite Temperature" : "Текущая температура", disk.temperature_source].filter(Boolean).join(" · ")}>
+                        {reading(disk.temp_c, 0, "°C") ?? "Нет данных"}
+                      </span>
+                      {!!disk.temperature_channels?.length && <details className="basis-full text-[var(--nexus-muted)]">
+                        <summary className="cursor-pointer">Датчики и температурные пороги</summary>
+                        <dl className="mt-1 grid gap-1">{disk.temperature_channels.map(channel => (
+                          <div key={channel.index} className="flex justify-between gap-2">
+                            <dt>{channel.kind === "warning_limit" ? "Порог предупреждения" : channel.kind === "critical_limit" ? "Критический порог" : channel.name}</dt>
+                            <dd title={channel.name} className="shrink-0 font-mono">{reading(channel.temp_c, 0, "°C")}</dd>
+                          </div>
+                        ))}</dl>
+                      </details>}
                     </li>
                   ))}
                 </ul>
@@ -988,9 +990,9 @@ function HistoryPanel({
             ceiling={100}
             marks={[]}
             series={[
-              { key: "cpu_usage", color: "#00D5E8", label: "CPU" },
-              { key: "gpu_usage", color: "#36AFC0", label: "GPU" },
-              { key: "ram_used_percent", color: "#818CF8", label: "RAM" },
+              { key: "cpu_usage", color: "var(--aurora-chart-a)", label: "CPU" },
+              { key: "gpu_usage", color: "var(--aurora-chart-c)", label: "GPU" },
+              { key: "ram_used_percent", color: "var(--aurora-chart-b)", label: "RAM" },
             ]}
           />
         </div>
@@ -1031,7 +1033,7 @@ function HistoryPanel({
                 <tr key={point.timestamp} className="border-b border-[#202B38]/50 last:border-0">
                   <td className="px-4 py-2 font-mono text-[#8292A3]">{clock(point.timestamp)}</td>
                   <td className="px-4 py-2 font-mono font-semibold text-[#00D5E8]">
-                    {Math.max(point.cpu_usage, point.top_process_cpu).toFixed(0)}%
+                    {Math.max(point.cpu_usage ?? point.top_process_cpu, point.top_process_cpu).toFixed(0)}%
                   </td>
                   <td className="px-4 py-2 text-[#E5EDF5]">{point.top_process_name || "—"}</td>
                 </tr>

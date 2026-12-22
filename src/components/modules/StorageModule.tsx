@@ -1,28 +1,44 @@
 import { StorageDirectoryTree } from "./StorageDirectoryTree";
+import { StorageDuplicateFinder, StorageHashInspector, type ToolFile } from "./StorageIntelligence";
 import "./StorageDirectoryTree.css";
+import { StorageSimilarImages } from "./StorageSimilarImages";
+import { StorageImageMetadata } from "./StorageImageMetadata";
+import type { ChosenFile, DetailsTab } from "./StorageFileDetails";
 import { ModuleHeader } from "../ui/ModuleHeader";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { workspaceEntrance } from "../../lib/auroraMotion";
+import { useToolDestination } from "../../hooks/useToolDestination";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { motion } from "framer-motion";
 import {
   AlertTriangle,
-  FileText,
   FolderOpen,
+  Fingerprint,
+  Files,
+  Image,
+  X,
   HardDrive,
   Layers,
   Loader2,
   Play,
   RefreshCw,
-  Search,
   Square,
 } from "lucide-react";
 import {
-  copyTextToClipboard,
   formatBytes,
   getCategoryStyle,
 } from "../../lib/studio";
 import { useStorageScanElapsed } from "../../hooks/useStorageScanner";
 import type { NexusController } from "../../hooks/useNexusController";
+
+const StorageFileCompare = lazy(() => import("./StorageFileCompare").then(module => ({ default: module.StorageFileCompare })));
+const StorageFileDetails = lazy(() => import("./StorageFileDetails").then(module => ({ default: module.StorageFileDetails })));
+const StorageInsights = lazy(() => import("./StorageInsights").then(module => ({ default: module.StorageInsights })));
+const StorageZipInspector = lazy(() => import("./StorageZipInspector").then(module => ({ default: module.StorageZipInspector })));
+
+function PendingStorageTool() {
+  return <p className="nexus-empty" role="status">Открываем инструмент…</p>;
+}
 
 interface DiskHealthInfo {
   device_id?: number | null;
@@ -51,6 +67,7 @@ function StorageScanButton({
   isCancelling,
   startedAt,
   hasTarget,
+  folderTarget,
   onStartScan,
   onCancelScan,
 }: {
@@ -58,6 +75,7 @@ function StorageScanButton({
   isCancelling: boolean;
   startedAt: number | null;
   hasTarget: boolean;
+  folderTarget: boolean;
   onStartScan: () => void;
   onCancelScan: () => void;
 }) {
@@ -71,7 +89,7 @@ function StorageScanButton({
         className="nexus-button nexus-button--primary"
       >
         {isScanning ? <Loader2 size={14} className="animate-spin" /> : <Play size={14} />}
-        {isCancelling ? "Остановка…" : isScanning ? `Сканирование · ${scanElapsedSec} с` : "Сканировать том"}
+        {isCancelling ? "Остановка…" : isScanning ? `Сканирование · ${scanElapsedSec} с` : folderTarget ? "Сканировать папку" : "Сканировать том"}
       </button>
       {(isScanning || isCancelling) && (
         <button
@@ -102,31 +120,78 @@ export function StorageModule({ c }: { c: NexusController }) {
     scanStartedAt,
     scanTarget,
     scanCancelled,
+    scanAttempt,
     scanResult,
     scanError,
     handleStartStorageScan,
     handleCancelStorageScan,
     handleOpenPathInExplorer,
-    filteredTopFiles,
-    fileSearch,
-    setFileSearch,
   } = c;
 
   const { storageLocation, goToStorage } = c;
   const { view } = storageLocation;
+  const [tool, setTool] = useState<"explorer" | "duplicates" | "similar" | "compare" | "insights">("explorer");
+  useToolDestination("storage", setTool);
+  const [hashFiles, setHashFiles] = useState<{ scanId: number; files: ToolFile[] }>();
+  const [metadataFile, setMetadataFile] = useState<{ scanId: number; file: ToolFile }>();
+  const [inspector, setInspector] = useState<DetailsTab | "hash" | "metadata" | "zip">("hash");
+  const [compareFiles, setCompareFiles] = useState<[ChosenFile | null, ChosenFile | null]>([null, null]);
+  const [hashError, setHashError] = useState("");
   const setView = (view: "analysis" | "smart") => goToStorage({ ...storageLocation, view });
   const [diskHealth, setDiskHealth] = useState<DiskHealthInfo[]>([]);
   const [diskHealthLoading, setDiskHealthLoading] = useState(true);
   const [diskHealthError, setDiskHealthError] = useState("");
   const diskHealthPending = useRef(false);
   const [profileScan, setProfileScan] = useState(false);
-  const [copiedPath, setCopiedPath] = useState("");
-  const [locating, setLocating] = useState(false);
   const locateRequest = useRef(0);
   const currentScanId = scanResult?.scan_id;
+  const folderTarget = Boolean(selectedDriveOrPath) && !/^[a-z]:[\\/]?$/i.test(selectedDriveOrPath);
+
+  async function chooseFolder() {
+    try {
+      const folder = await invoke<string | null>("archive_pick_folder", { title: "Выбрать папку для анализа" });
+      if (!folder) return;
+      goToStorage({ volume: folder, folder: "", view: "analysis" });
+      await handleStartStorageScan(folder, profileScan);
+    } catch (error) {
+      c.setScanError(String(error));
+    }
+  }
+
+  function openInspector(file: ToolFile, tab: DetailsTab | "metadata" | "zip") {
+    if (currentScanId === undefined) return;
+    setMetadataFile({ scanId: currentScanId, file });
+    setInspector(tab);
+  }
+
+  function selectForCompare(file: ToolFile) {
+    if (currentScanId === undefined) return;
+    const entry: ChosenFile = { input: { kind: "indexed", scan_id: currentScanId, id: file.id }, name: file.name, path: file.path };
+    if (!compareFiles[0] || compareFiles[1]) setCompareFiles([entry, null]);
+    else {
+      setCompareFiles([compareFiles[0], entry]);
+      setTool("compare");
+    }
+  }
+
+  const inspected = metadataFile?.scanId === currentScanId ? metadataFile : undefined;
+  const inspectorInput = useMemo(() => inspected
+    ? { kind: "indexed" as const, scan_id: inspected.scanId, id: inspected.file.id } : undefined, [inspected]);
+
+  function addToHash(file: ToolFile) {
+    setInspector("hash");
+    if (currentScanId === undefined) return;
+    const files = hashFiles?.scanId === currentScanId ? hashFiles.files : [];
+    setHashError("");
+    if (files.some(item => item.id === file.id)) return;
+    if (files.length === 32) {
+      setHashError("В Inspector можно добавить до 32 файлов за одну проверку.");
+      return;
+    }
+    setHashFiles({ scanId: currentScanId, files: [...files, file] });
+  }
 
   useLayoutEffect(() => {
-    setLocating(false);
     return () => { locateRequest.current++; };
   }, [storageLocation, currentScanId]);
 
@@ -134,14 +199,14 @@ export function StorageModule({ c }: { c: NexusController }) {
     const scanId = currentScanId;
     if (scanId === undefined) return;
     const request = ++locateRequest.current;
-    setLocating(true);
     try {
       const [folder, file] = await invoke<[string, string]>("locate_storage_file", { scanId, path });
-      if (locateRequest.current === request) goToStorage({ volume: selectedDriveOrPath, scanId, folder, file, view: "analysis" });
+      if (locateRequest.current === request) {
+        setTool("explorer");
+        goToStorage({ volume: selectedDriveOrPath, scanId, folder, file, view: "analysis" });
+      }
     } catch (error) {
       if (locateRequest.current === request) c.setScanError(String(error));
-    } finally {
-      if (locateRequest.current === request) setLocating(false);
     }
   };
 
@@ -192,11 +257,8 @@ export function StorageModule({ c }: { c: NexusController }) {
   return (
     <motion.div
       key="storage"
-      initial={{ opacity: 0, y: 6 }}
-      animate={{ opacity: 1, y: 0 }}
-      exit={{ opacity: 0, y: -4 }}
-      transition={{ duration: 0.16, ease: "easeOut" }}
-      className="avs-module avs-storage w-full space-y-4"
+      {...workspaceEntrance()}
+      className="avs-module avs-storage w-full space-y-4" data-tool-id={tool==="explorer"?undefined:"storage."+tool}
     >
       <ModuleHeader module="storage"
         title="Анализатор накопителей"
@@ -213,6 +275,7 @@ export function StorageModule({ c }: { c: NexusController }) {
             isCancelling={isCancellingScan}
             startedAt={scanStartedAt}
             hasTarget={Boolean(selectedDriveOrPath)}
+            folderTarget={folderTarget}
             onStartScan={() => void handleStartStorageScan(undefined, profileScan)}
             onCancelScan={() => void handleCancelStorageScan()}
           />
@@ -221,10 +284,59 @@ export function StorageModule({ c }: { c: NexusController }) {
       />
 
       <div className="avs-workspace-tabs" role="group" aria-label="Представление накопителей">
-        <button type="button" aria-pressed={view === "analysis"} onClick={() => setView("analysis")}><Layers size={16} /> Дерево и файлы</button>
+        <button type="button" aria-pressed={view === "analysis" && tool === "explorer"} onClick={() => { setTool("explorer"); setView("analysis"); }}><Layers size={16} /> Дерево и файлы</button>
+        <button type="button" aria-pressed={view === "analysis" && tool === "duplicates"} onClick={() => { setTool("duplicates"); setView("analysis"); }}><Fingerprint size={16} /> Дубликаты</button>
+        <button type="button" aria-pressed={view === "analysis" && tool === "similar"} onClick={() => { setTool("similar"); setView("analysis"); }}><Image size={16} /> Похожие изображения</button>
+        <button type="button" aria-pressed={view === "analysis" && tool === "compare"} onClick={() => { setTool("compare"); setView("analysis"); }}><Files size={16} /> Сравнение файлов{compareFiles[0] && !compareFiles[1] ? " · 1 файл" : ""}</button>
+        <button type="button" aria-pressed={view === "analysis" && tool === "insights"} onClick={() => { setTool("insights"); setView("analysis"); }}>Аналитика</button>
         <button type="button" aria-pressed={view === "smart"} onClick={() => setView("smart")}><HardDrive size={16} /> Состояние S.M.A.R.T.</button>
       </div>
-      {view === "analysis" && <div className="avs-volume-workspace">
+      {view === "analysis" && inspected && inspectorInput &&
+        <section className="nexus-panel avs-tool-panel avs-inspector-heading" aria-label="Inspector файла">
+          <header><div className="avs-tool-actions">
+            <strong title={inspected.file.path}>{inspected.file.name}</strong>
+            {([
+              ["overview", "Overview"], ["security", "Security"],
+              ...(/\.(exe|dll|sys|ocx|cpl|scr|efi|mui)$/i.test(inspected.file.name) ? [["executable", "Executable"]] : []),
+              ...(/\.(png|jpe?g|jfif|webp|bmp|gif|tiff?|apng)$/i.test(inspected.file.name) || inspector === "metadata" ? [["metadata", "Metadata"]] : []),
+              ...(/\.zip$/i.test(inspected.file.name) || inspector === "zip" ? [["zip", "ZIP Inspector"]] : []),
+            ] as [DetailsTab | "metadata" | "zip", string][]).map(([tab,label]) =>
+              <button type="button" key={tab} className="nexus-button" aria-pressed={inspector === tab} onClick={() => setInspector(tab)}>{label}</button>)}
+            <button type="button" className="nexus-button" aria-pressed={inspector === "hash"} onClick={() => addToHash(inspected.file)}>Hashes</button>
+          </div><button type="button" className="nexus-button" aria-label="Закрыть Inspector файла" onClick={() => { setMetadataFile(undefined); setInspector("hash"); }}><X size={16} /></button></header>
+          {inspector === "metadata" && <StorageImageMetadata key={inspected.scanId + "/" + inspected.file.id} scanId={inspected.scanId} file={inspected.file} />}
+          <Suspense fallback={<PendingStorageTool />}>
+            {inspector === "zip" && <StorageZipInspector key={inspected.scanId + "/" + inspected.file.id} input={inspectorInput} />}
+            {(inspector === "overview" || inspector === "security" || inspector === "executable") &&
+              <StorageFileDetails key={inspected.scanId + "/" + inspected.file.id + "/" + inspector} input={inspectorInput} tab={inspector} />}
+          </Suspense>
+        </section>}
+      {view === "analysis" && currentScanId !== undefined && (
+        <p className="nexus-panel px-3 py-2 text-xs text-[var(--nexus-muted)]">
+          Инструменты проверяют файл, открытый во время операции. Индекс хранит размер и доступное время изменения. Идентичность файла на момент сканирования не подтверждается.
+        </p>
+      )}
+      {view === "analysis" && currentScanId !== undefined && hashFiles?.scanId === currentScanId && <div hidden={!!inspected && inspector !== "hash"}>
+        {hashError && <p className="nexus-message nexus-message--error" role="alert">{hashError}</p>}
+        <StorageHashInspector key={currentScanId} scanId={currentScanId} files={hashFiles.files}
+          remove={id => { setHashError(""); setHashFiles({ scanId: currentScanId, files: hashFiles.files.filter(file => file.id !== id) }); }}
+          close={() => { setHashError(""); setHashFiles(undefined); setInspector("overview"); }} />
+      </div>}
+      {view === "analysis" && tool === "insights" && <Suspense fallback={<PendingStorageTool />}>
+        <StorageInsights key={currentScanId ?? "none"} scan={scanResult}
+          folder={storageLocation.scanId === currentScanId ? storageLocation.folder : ""} attempt={scanAttempt}
+          reveal={handleOpenPathInExplorer} locate={path => void locate(path)} inspect={file => openInspector(file, "overview")} />
+      </Suspense>}
+      {view === "analysis" && tool === "compare" && <Suspense fallback={<PendingStorageTool />}>
+        <StorageFileCompare files={compareFiles} change={setCompareFiles} />
+      </Suspense>}
+      {view === "analysis" && tool === "similar" && <StorageSimilarImages key={currentScanId ?? "none"} scanId={currentScanId}
+        folder={storageLocation.scanId === currentScanId ? storageLocation.folder : ""}
+        target={scanResult?.target_path ?? selectedDriveOrPath} reveal={handleOpenPathInExplorer} metadata={file => openInspector(file, "metadata")} compare={selectForCompare} />}
+      {view === "analysis" && tool === "duplicates" && <StorageDuplicateFinder scanId={currentScanId}
+        target={scanResult?.target_path ?? selectedDriveOrPath}
+        reveal={handleOpenPathInExplorer} addToHash={addToHash} compare={selectForCompare} />}
+      {view === "analysis" && tool === "explorer" && <div className="avs-volume-workspace">
       {/* Панель выбора тома и ёмкости */}
       <section className="nexus-panel avs-storage-volumes p-4" aria-label="Тома Windows" aria-busy={drivesLoading}>
         <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
@@ -234,6 +346,10 @@ export function StorageModule({ c }: { c: NexusController }) {
                 {drivesLoading ? "Получение списка томов…" : drivesError ? "Список томов недоступен" : "Доступных томов нет"}
               </span>
             )}
+            <button type="button" className="nexus-button" disabled={isScanning || isCancellingScan} onClick={() => void chooseFolder()}>
+              <FolderOpen size={16} /> Выбрать папку
+            </button>
+            {folderTarget && <small className="break-all text-[var(--nexus-muted)]" title={selectedDriveOrPath}>{selectedDriveOrPath}</small>}
             {availableDrives.map((drive) => {
               const mount = drive.mount_point;
               const selected = selectedDriveOrPath.toUpperCase() === mount.toUpperCase();
@@ -402,42 +518,13 @@ export function StorageModule({ c }: { c: NexusController }) {
                 ? Math.max(0, matchedVolume.total_bytes - matchedVolume.available_bytes) : null}
               navigate={(folder) => goToStorage({ volume: selectedDriveOrPath, folder, scanId: scanResult.scan_id, view })}
               reveal={handleOpenPathInExplorer}
+              addToHash={addToHash}
+              openMetadata={file => openInspector(file, "metadata")}
+              openDetails={file => openInspector(file, "overview")}
+              openZip={file => openInspector(file, "zip")}
+              compareFile={selectForCompare}
             />
           )}
-          <details className="nexus-panel avs-large-files p-3">
-            <summary className="cursor-pointer text-sm font-semibold">Крупнейшие файлы тома · {scanResult.top_files.length}</summary>
-            <label className="avs-large-search">
-              <Search size={14} aria-hidden />
-              <input value={fileSearch} onChange={(event) => setFileSearch(event.target.value)}
-                aria-label="Поиск среди крупнейших файлов" placeholder="Имя, расширение или путь" />
-            </label>
-            {filteredTopFiles.length === 0 ? <p className="nexus-empty">Крупные файлы не найдены</p> :
-              <div className="avs-large-list">
-                <table aria-label="Крупнейшие файлы тома">
-                  <thead><tr><th scope="col">Имя и путь</th><th scope="col">Размер</th><th scope="col">Действия</th></tr></thead>
-                  <tbody>{filteredTopFiles.map(file => (
-                    <tr key={file.path}>
-                      <td title={file.path}><FileText size={14} aria-hidden /><strong>{file.name}</strong><small>{file.path}</small></td>
-                      <td>{formatBytes(file.size_bytes)}</td>
-                      <td>
-                        <button type="button" className="nexus-button" onClick={() => void locate(file.path)} disabled={locating}
-                          aria-label={`Найти в дереве: ${file.name}`}>В дереве</button>
-                        <button type="button" className="nexus-button" onClick={() => void handleOpenPathInExplorer(file.path)}
-                          title="Показать в Проводнике" aria-label={`Показать файл: ${file.name}`}><FolderOpen size={15} /></button>
-                        <button type="button" className="nexus-button" aria-label={`Копировать путь: ${file.name}`}
-                          onClick={async () => {
-                            try {
-                              await copyTextToClipboard(file.path);
-                              setCopiedPath(file.path);
-                            } catch (error) { c.setScanError(String(error)); }
-                          }}>
-                          {copiedPath === file.path ? "Скопировано" : "Путь"}
-                        </button>
-                      </td>
-                    </tr>))}</tbody>
-                </table>
-              </div>}
-          </details>
           {scanResult.diagnostics && (
             <details className="nexus-panel p-4 text-sm">
               <summary className="cursor-pointer font-semibold">Диагностика сканирования</summary>

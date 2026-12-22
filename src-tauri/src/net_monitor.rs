@@ -1,4 +1,16 @@
 use serde::Serialize;
+use std::net::SocketAddr;
+
+#[derive(Default)]
+pub(crate) struct LocalFacts {
+    pub(crate) active: usize,
+    pub(crate) virtual_count: usize,
+    pub(crate) routes_known: bool,
+    pub(crate) v4: Vec<(SocketAddr, u32)>,
+    pub(crate) v6: Vec<(SocketAddr, u32)>,
+    pub(crate) interface_errors: u64,
+    pub(crate) counter_scope: Vec<u64>,
+}
 
 #[derive(Serialize, Clone, Debug)]
 pub struct NetworkAdapterInfo {
@@ -159,6 +171,7 @@ mod imp {
         last_rates: HashMap<u64, (f64, f64)>,
         sys_prev_counters: HashMap<u64, CounterSample>,
         sys_last_rates: (f32, f32),
+        sys_last_poll: Option<Instant>,
         session_baselines: HashMap<u64, (u64, u64)>,
     }
 
@@ -169,16 +182,30 @@ mod imp {
                 last_rates: HashMap::new(),
                 sys_prev_counters: HashMap::new(),
                 sys_last_rates: (0.0, 0.0),
+                sys_last_poll: None,
                 session_baselines: HashMap::new(),
             }
         }
 
         pub fn read_system_throughput_kbps(&mut self) -> Result<(f32, f32), String> {
+            let _ = self.read_system_throughput()?;
+            Ok(self.sys_last_rates)
+        }
+
+        pub fn read_system_throughput(&mut self) -> Result<Option<(f64, f64)>, String> {
             let now = Instant::now();
+            if self
+                .sys_last_poll
+                .is_some_and(|last| now.duration_since(last).as_millis() < 200)
+            {
+                return Ok(None);
+            }
             let if_rows = read_if_table()?;
+            self.sys_last_poll = Some(now);
+            let mut current = HashMap::new();
             let mut total_rx_bps = 0.0f64;
             let mut total_tx_bps = 0.0f64;
-            let mut updated_any = false;
+            let mut all_available = !self.sys_prev_counters.is_empty();
 
             for row in if_rows {
                 // Пропускаем NDIS-фильтры, loopback и неактивные виртуальные минипорты
@@ -190,40 +217,36 @@ mod imp {
                 {
                     continue;
                 }
-                if let Some(prev) = self.sys_prev_counters.get(&row.luid) {
-                    let dt = now.duration_since(prev.at).as_secs_f64();
-                    if dt >= 0.2 {
-                        total_rx_bps += row.in_octets.saturating_sub(prev.in_octets) as f64 / dt;
-                        total_tx_bps += row.out_octets.saturating_sub(prev.out_octets) as f64 / dt;
-                        self.sys_prev_counters.insert(
-                            row.luid,
-                            CounterSample {
-                                in_octets: row.in_octets,
-                                out_octets: row.out_octets,
-                                at: now,
-                            },
-                        );
-                        updated_any = true;
-                    }
-                } else {
-                    self.sys_prev_counters.insert(
-                        row.luid,
-                        CounterSample {
-                            in_octets: row.in_octets,
-                            out_octets: row.out_octets,
-                            at: now,
-                        },
-                    );
-                }
+                current.entry(row.luid).or_insert(CounterSample {
+                    in_octets: row.in_octets,
+                    out_octets: row.out_octets,
+                    at: now,
+                });
             }
 
-            if updated_any {
-                self.sys_last_rates = (
-                    (total_rx_bps / 1024.0) as f32,
-                    (total_tx_bps / 1024.0) as f32,
-                );
+            all_available &= current.len() == self.sys_prev_counters.len();
+            for (id, row) in &current {
+                let delta = self.sys_prev_counters.get(id).and_then(|prev| {
+                    let dt = now.duration_since(prev.at).as_secs_f64();
+                    (0.2..=4.5).contains(&dt).then_some(())?;
+                    Some((
+                        row.in_octets.checked_sub(prev.in_octets)? as f64 / dt,
+                        row.out_octets.checked_sub(prev.out_octets)? as f64 / dt,
+                    ))
+                });
+                if let Some((rx, tx)) = delta {
+                    total_rx_bps += rx;
+                    total_tx_bps += tx;
+                } else {
+                    all_available = false;
+                }
             }
-            Ok(self.sys_last_rates)
+            self.sys_prev_counters = current;
+            self.sys_last_rates = (
+                (total_rx_bps / 1024.0) as f32,
+                (total_tx_bps / 1024.0) as f32,
+            );
+            Ok(all_available.then_some((total_rx_bps, total_tx_bps)))
         }
 
         pub fn snapshot(
@@ -242,7 +265,7 @@ mod imp {
             let now = Instant::now();
 
             let if_rows = read_if_table()?;
-            let addrs = read_adapter_addresses()?;
+            let addrs = read_adapter_addresses(false)?;
             let nic_meta = nic_registry_metadata();
 
             let mut row_by_luid: HashMap<u64, IfRowSnapshot> = HashMap::new();
@@ -508,6 +531,11 @@ mod imp {
         luid: u64,
         if_index: u32,
         if_type: u32,
+        prefixes: Vec<String>,
+        ipv4_metric: u32,
+        ipv6_metric: u32,
+        mtu: u32,
+        dhcp_v4: bool,
         adapter_guid: String,
         friendly_name: String,
         description: String,
@@ -606,11 +634,251 @@ mod imp {
         }
     }
 
-    fn read_adapter_addresses() -> Result<Vec<AddrSnapshot>, String> {
+    pub(crate) fn local_network_context() -> Result<
+        (crate::network_intelligence::Output, super::LocalFacts),
+        crate::aurora_core::contracts::Error,
+    > {
+        use crate::{
+            aurora_core::contracts::{Category, Error},
+            network_intelligence::Output,
+        };
+        use windows::Win32::NetworkManagement::IpHelper::{
+            GetIpForwardTable2, MIB_IPFORWARD_TABLE2,
+        };
+        let mut output = Output::default();
+        let adapters = read_adapter_addresses(true).map_err(|_| {
+            Error::new(
+                "network_interfaces",
+                Category::DependencyUnavailable,
+                "network",
+                "Windows не вернула таблицу адаптеров.",
+            )
+        })?;
+        let interfaces = read_if_table().map_err(|_| {
+            Error::new(
+                "network_interfaces",
+                Category::DependencyUnavailable,
+                "network",
+                "Windows не вернула состояние интерфейсов.",
+            )
+        })?;
+        let mut routes = Vec::new();
+        let mut facts = super::LocalFacts {
+            active: interfaces
+                .iter()
+                .filter(|entry| entry.if_type != 24 && entry.oper_status == IfOperStatusUp.0)
+                .count(),
+            virtual_count: interfaces
+                .iter()
+                .filter(|entry| entry.if_type != 24 && entry.flags & 1 == 0)
+                .count(),
+            ..Default::default()
+        };
+        unsafe {
+            let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+            if GetIpForwardTable2(AF_UNSPEC, &mut table).0 == 0 && !table.is_null() {
+                facts.routes_known = true;
+                let size = (*table).NumEntries as usize;
+                for route in std::slice::from_raw_parts((*table).Table.as_ptr(), size) {
+                    let prefix = &route.DestinationPrefix;
+                    if prefix.PrefixLength != 0 {
+                        continue;
+                    }
+                    let address = |addr: &windows::Win32::Networking::WinSock::SOCKADDR_INET| {
+                        let len = match addr.si_family {
+                            AF_INET => std::mem::size_of::<SOCKADDR_IN>(),
+                            AF_INET6 => std::mem::size_of::<SOCKADDR_IN6>(),
+                            _ => return None,
+                        };
+                        sockaddr_to_ip(&SOCKET_ADDRESS {
+                            lpSockaddr: std::ptr::from_ref(addr).cast_mut().cast(),
+                            iSockaddrLength: len as i32,
+                        })
+                    };
+                    if let (Some(destination), Some(next)) =
+                        (address(&prefix.Prefix), address(&route.NextHop))
+                    {
+                        let mut addr = std::net::SocketAddr::new(next, 0);
+                        if let std::net::SocketAddr::V6(ref mut v6) = addr {
+                            let scope = route.NextHop.Ipv6.Anonymous.sin6_scope_id;
+                            v6.set_scope_id(if scope == 0 && v6.ip().is_unicast_link_local() {
+                                route.InterfaceIndex
+                            } else {
+                                scope
+                            });
+                        }
+                        routes.push((destination, addr, route.InterfaceLuid.Value, route.Metric));
+                    }
+                }
+                FreeMibTable(table.cast());
+            } else {
+                output.row("Маршруты", "Состояние", "Таблица маршрутов недоступна");
+            }
+        }
+        for version in [false, true] {
+            let mut family: Vec<_> = routes
+                .iter()
+                .filter_map(|(destination, next, luid, metric)| {
+                    let data = adapters.iter().find(|entry| entry.luid == *luid)?;
+                    let status = interfaces.iter().find(|entry| entry.luid == *luid)?;
+                    (destination.is_ipv6() == version && status.oper_status == IfOperStatusUp.0)
+                        .then_some((
+                            *next,
+                            &data.friendly_name,
+                            metric.saturating_add(if version {
+                                data.ipv6_metric
+                            } else {
+                                data.ipv4_metric
+                            }),
+                            *luid,
+                        ))
+                })
+                .collect();
+            family.sort_unstable_by_key(|(address, _, metric, luid)| (*metric, *address, *luid));
+            let list = if version {
+                &mut facts.v6
+            } else {
+                &mut facts.v4
+            };
+            for (address, _, metric, luid) in &family {
+                list.push((*address, *metric));
+                if Some(metric) == family.first().map(|(_, _, first, _)| first)
+                    && !facts.counter_scope.contains(luid)
+                {
+                    facts.counter_scope.push(*luid);
+                }
+            }
+            let field = if version {
+                "IPv6 ::/0"
+            } else {
+                "IPv4 0.0.0.0/0"
+            };
+            if family.is_empty() {
+                output.row("Маршруты", field, "Активный маршрут по умолчанию не найден");
+            }
+            for (next, name, metric, _) in family.into_iter().take(16) {
+                output.row(
+                    "Маршруты",
+                    field,
+                    format!("{name} → {} · суммарная метрика {metric}", next.ip()),
+                );
+            }
+        }
+        for adapter in adapters.into_iter().take(64) {
+            let details = interfaces.iter().find(|row| row.luid == adapter.luid);
+            let section = format!("{} · #{}", adapter.friendly_name, adapter.if_index);
+            let desc = adapter.description.to_lowercase();
+            let physical = details.is_some_and(|entry| entry.flags & 1 != 0);
+            let tunnel = matches!(adapter.if_type, 23 | 131);
+            let kind = if adapter.if_type == 24 {
+                "Loopback"
+            } else if tunnel {
+                "PPP / туннель"
+            } else if ["wireguard", "openvpn", "wintun", "tailscale"]
+                .iter()
+                .any(|word| desc.contains(word))
+            {
+                "VPN / туннель (по драйверу)"
+            } else if physical && adapter.if_type == 71 {
+                "Физический Wi‑Fi"
+            } else if physical && adapter.if_type == 6 {
+                "Физический Ethernet"
+            } else if physical {
+                "Физический адаптер"
+            } else if details.is_some() {
+                "Программный / виртуальный адаптер"
+            } else {
+                "Н/Д"
+            };
+            output.row(&section, "Тип подключения", kind);
+            output.row(&section, "Описание", &adapter.description);
+            output.row(
+                &section,
+                "Состояние",
+                details.map_or("Н/Д".into(), |row| {
+                    map_oper_status(row.oper_status, row.media_connected).1
+                }),
+            );
+            output.row(
+                &section,
+                "IPv4 / IPv6 с префиксом",
+                if adapter.prefixes.is_empty() {
+                    "—".into()
+                } else {
+                    adapter.prefixes.join(", ")
+                },
+            );
+            output.row(
+                &section,
+                "Шлюзы",
+                if adapter.gateways.is_empty() {
+                    "—".into()
+                } else {
+                    adapter.gateways.join(", ")
+                },
+            );
+            output.row(
+                &section,
+                "DNS",
+                if adapter.dns_servers.is_empty() {
+                    "—".into()
+                } else {
+                    adapter.dns_servers.join(", ")
+                },
+            );
+            output.row(
+                &section,
+                "DHCP IPv4",
+                if adapter.dhcp_v4 {
+                    "Включён"
+                } else {
+                    "Выключен"
+                },
+            );
+            output.row(&section, "MTU, байт", adapter.mtu);
+            if let Some(row) = details {
+                output.row(
+                    &section,
+                    "Ошибки RX / TX",
+                    format!("{} / {}", row.in_errors, row.out_errors),
+                );
+                output.row(
+                    &section,
+                    "Отброшено RX / TX",
+                    format!("{} / {}", row.in_discards, row.out_discards),
+                );
+                let speed = |speed| {
+                    if speed == 0 || speed == u64::MAX {
+                        "Н/Д".into()
+                    } else {
+                        format!("{} Мбит/с", speed / 1_000_000)
+                    }
+                };
+                output.row(
+                    &section,
+                    "Приём / передача",
+                    format!(
+                        "{} / {}",
+                        speed(row.rx_link_speed),
+                        speed(row.tx_link_speed)
+                    ),
+                );
+            }
+        }
+        facts.counter_scope.sort_unstable();
+        facts.interface_errors = interfaces
+            .iter()
+            .filter(|entry| facts.counter_scope.contains(&entry.luid))
+            .map(|entry| entry.in_errors.saturating_add(entry.out_errors))
+            .fold(0u64, u64::saturating_add);
+        Ok((output, facts))
+    }
+
+    fn read_adapter_addresses(profile: bool) -> Result<Vec<AddrSnapshot>, String> {
         unsafe {
             let flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_INCLUDE_ALL_INTERFACES;
             let mut size: u32 = 64 * 1024;
-            let mut buf: Vec<u8> = vec![0; size as usize];
+            let mut buf = vec![0u64; (size as usize).div_ceil(8)];
 
             for _ in 0..4 {
                 let ptr = buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH;
@@ -634,11 +902,18 @@ mod imp {
                             String::new()
                         };
 
+                        let mut prefixes = Vec::new();
                         let mut ipv4_addresses = Vec::new();
                         let mut ipv6_addresses = Vec::new();
                         let mut u_cur = item.FirstUnicastAddress;
                         while !u_cur.is_null() {
                             if let Some(ip) = sockaddr_to_ip(&(*u_cur).Address) {
+                                if profile {
+                                    push_unique(
+                                        &mut prefixes,
+                                        format!("{ip}/{}", (*u_cur).OnLinkPrefixLength),
+                                    );
+                                }
                                 match ip {
                                     IpAddr::V4(v4) => {
                                         push_unique(&mut ipv4_addresses, v4.to_string())
@@ -677,6 +952,11 @@ mod imp {
                             luid: item.Luid.Value,
                             if_index,
                             if_type: item.IfType,
+                            prefixes,
+                            ipv4_metric: item.Ipv4Metric,
+                            ipv6_metric: item.Ipv6Metric,
+                            mtu: item.Mtu,
+                            dhcp_v4: item.Anonymous2.Flags & 0x4 != 0,
                             adapter_guid: pstr_to_string(item.AdapterName),
                             friendly_name: pwstr_to_string(item.FriendlyName),
                             description: pwstr_to_string(item.Description),
@@ -691,7 +971,10 @@ mod imp {
                     return Ok(out);
                 }
                 if code == ERROR_BUFFER_OVERFLOW.0 {
-                    buf.resize(size.max(64 * 1024) as usize, 0);
+                    if size > 4 * 1024 * 1024 {
+                        return Err("Adapter address buffer limit exceeded".into());
+                    }
+                    buf.resize((size.max(64 * 1024) as usize).div_ceil(8), 0);
                     continue;
                 }
                 return Err(format!("GetAdaptersAddresses failed: {code}"));
@@ -866,13 +1149,85 @@ mod imp {
     }
 
     pub fn icmp_ping_ipv4(ip: Ipv4Addr, timeout_ms: u32) -> Option<u32> {
+        diagnostic_ping(std::net::SocketAddr::new(ip.into(), 0), timeout_ms).ok()
+    }
+
+    pub(crate) fn diagnostic_ping(
+        address: std::net::SocketAddr,
+        timeout_ms: u32,
+    ) -> Result<u32, &'static str> {
+        use windows::Win32::{
+            Foundation::GetLastError,
+            NetworkManagement::IpHelper::{
+                ICMPV6_ECHO_REPLY_LH, IP_REQ_TIMED_OUT, Icmp6CreateFile, Icmp6SendEcho2,
+            },
+            Networking::WinSock::{IN6_ADDR, IN6_ADDR_0, SOCKADDR_IN6_0},
+        };
+        let failed = |code| {
+            if code == IP_REQ_TIMED_OUT || code == 1460 {
+                "timeout"
+            } else {
+                "unavailable"
+            }
+        };
+        let payload = b"AURORA-ICMP";
+        if let std::net::SocketAddr::V6(address) = address {
+            unsafe {
+                let handle = Icmp6CreateFile().map_err(|_| "unavailable")?;
+                let source = SOCKADDR_IN6 {
+                    sin6_family: AF_INET6,
+                    ..Default::default()
+                };
+                let dest = SOCKADDR_IN6 {
+                    sin6_family: AF_INET6,
+                    sin6_addr: IN6_ADDR {
+                        u: IN6_ADDR_0 {
+                            Byte: address.ip().octets(),
+                        },
+                    },
+                    Anonymous: SOCKADDR_IN6_0 {
+                        sin6_scope_id: address.scope_id(),
+                    },
+                    ..Default::default()
+                };
+                let mut reply = [0u64; 16];
+                let count = Icmp6SendEcho2(
+                    handle,
+                    None,
+                    None,
+                    None,
+                    &source,
+                    &dest,
+                    payload.as_ptr().cast(),
+                    payload.len() as u16,
+                    None,
+                    reply.as_mut_ptr().cast(),
+                    size_of_val(&reply) as u32,
+                    timeout_ms,
+                );
+                let status = GetLastError().0;
+                let _ = IcmpCloseHandle(handle);
+                if count == 0 {
+                    return Err(failed(status));
+                }
+                let reply = &*reply.as_ptr().cast::<ICMPV6_ECHO_REPLY_LH>();
+                return if reply.Status == 0 {
+                    Ok(reply.RoundTripTime)
+                } else {
+                    Err(failed(reply.Status))
+                };
+            }
+        }
+        let std::net::SocketAddr::V4(address) = address else {
+            return Err("unavailable");
+        };
+        let ip = address.ip();
         unsafe {
             let Ok(handle) = IcmpCreateFile() else {
-                return None;
+                return Err("unavailable");
             };
-            let payload = b"NEXUS-HUD-PING";
             let reply_size = (std::mem::size_of::<ICMP_ECHO_REPLY>() + payload.len() + 32) as u32;
-            let mut reply_buf = vec![0u8; reply_size as usize];
+            let mut reply_buf = vec![0u64; (reply_size as usize).div_ceil(8)];
             let dest_addr = u32::from_ne_bytes(ip.octets());
             let count = IcmpSendEcho(
                 handle,
@@ -884,15 +1239,16 @@ mod imp {
                 reply_size,
                 timeout_ms,
             );
+            let status = GetLastError().0;
             let _ = IcmpCloseHandle(handle);
             if count == 0 {
-                return None;
+                return Err(failed(status));
             }
             let reply = &*(reply_buf.as_ptr() as *const ICMP_ECHO_REPLY);
             if reply.Status != 0 {
-                return None;
+                return Err(failed(reply.Status));
             }
-            Some(reply.RoundTripTime)
+            Ok(reply.RoundTripTime)
         }
     }
 
@@ -972,6 +1328,9 @@ mod imp {
         pub fn read_system_throughput_kbps(&mut self) -> Result<(f32, f32), String> {
             Err("Доступно только в Windows".to_string())
         }
+        pub fn read_system_throughput(&mut self) -> Result<Option<(f64, f64)>, String> {
+            Ok(None)
+        }
         pub fn snapshot(
             &mut self,
             _selected_adapter_id: Option<&str>,
@@ -1002,6 +1361,34 @@ mod imp {
 }
 
 pub use imp::{NetworkMonitorState, icmp_ping_ipv4, probe_network_health};
+#[cfg(windows)]
+pub(crate) use imp::{diagnostic_ping, local_network_context};
+
+#[cfg(not(windows))]
+pub(crate) fn local_network_context()
+-> Result<(crate::network_intelligence::Output, LocalFacts), crate::aurora_core::contracts::Error> {
+    use crate::aurora_core::contracts::{Category, Error};
+    Err(Error::new(
+        "network_interfaces",
+        Category::Unsupported,
+        "network",
+        "Локальный профиль доступен в Windows.",
+    ))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn diagnostic_ping(_: SocketAddr, _: u32) -> Result<u32, &'static str> {
+    Err("unavailable")
+}
+
+pub(crate) fn local_network_profile()
+-> Result<crate::network_intelligence::Output, crate::aurora_core::contracts::Error> {
+    local_network_context().map(|(profile, _)| profile)
+}
+
+pub(crate) fn local_network_facts() -> Result<LocalFacts, crate::aurora_core::contracts::Error> {
+    local_network_context().map(|(_, facts)| facts)
+}
 
 #[cfg(test)]
 mod tests {

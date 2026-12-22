@@ -1,9 +1,13 @@
+import auroraMark from "../../../public/aurora.svg";
 import { useWorkspaceState } from "../../hooks/useWorkspaceState";
 import { ModuleHeader } from "../ui/ModuleHeader";
-import { saveAuroraAppearance, type AuroraEffects } from "../../lib/auroraAppearance";
+import { AutoExportPanel } from "./AutoExportPanel";
+import { AppearanceSettings } from "./AppearanceSettings";
+import { useToolDestination } from "../../hooks/useToolDestination";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
+import { message } from "../../lib/auroraCore";
 import { Check, Loader2, RefreshCw, Save, Trash2 } from "lucide-react";
 import { NumericInput } from "../ui/NumericInput";
 import { UtilityConfirmDialog } from "../ui/UtilityConfirmDialog";
@@ -83,7 +87,8 @@ export function SettingsModule({ c }: { c?: NexusController }) {
   const [savedSettings, setSavedSettings] = useState<NexusSettings | null>(null);
   const draft = savedSettings && { ...savedSettings, ...draftChanges };
   const [events, setEvents] = useState<NexusEvent[]>([]);
-  const [page, setPage] = useWorkspaceState<"appearance" | "windows" | "telemetry" | "journal" | "about">("settings.page", "appearance");
+  const [page, setPage] = useWorkspaceState<"appearance" | "reports" | "windows" | "telemetry" | "journal" | "about">("settings.page", "appearance");
+  useToolDestination("settings",setPage);
   const [filter, setFilter] = useWorkspaceState<"all" | "warnings">("settings.filter", "all");
   const [settingsError, setSettingsError] = useState("");
   const [logError, setLogError] = useState("");
@@ -93,11 +98,6 @@ export function SettingsModule({ c }: { c?: NexusController }) {
   const [logLoading, setLogLoading] = useState(true);
   const [confirmClear, setConfirmClear] = useState(false);
   const [version, setVersion] = useState("");
-  const [effects, setEffects] = useState<AuroraEffects>(() => {
-    const current = document.documentElement.dataset.auroraEffects;
-    return current === "full" || current === "reduced" ? current : "balanced";
-  });
-  const [appearanceError, setAppearanceError] = useState("");
   const [autostart, setAutostart] = useState<Startup | null>(null);
   const [autostartBusy, setAutostartBusy] = useState(false);
   const [autostartError, setAutostartError] = useState("");
@@ -203,13 +203,19 @@ export function SettingsModule({ c }: { c?: NexusController }) {
     setSaving(true);
     setSettingsError("");
     try {
-      await invoke("save_settings", { settings: draft });
+      const fields = savedSettings && (Object.keys(draft) as (keyof NexusSettings)[])
+        .filter(key => draft[key] !== savedSettings[key]);
+      if (savedSettings && fields?.length === 1 && fields[0] === "polling_rate_ms") {
+        await invoke("core_change_polling_rate", { expected: savedSettings.polling_rate_ms, next: draft.polling_rate_ms });
+      } else {
+        await invoke("save_settings", { settings: draft });
+      }
       setSavedSettings(draft);
       setDraftChanges({});
       applyRuntime(draft);
       setSaved(true);
     } catch (error) {
-      setSettingsError(`Ошибка сохранения настроек: ${String(error)}`);
+      setSettingsError("Ошибка сохранения настроек · " + message(error));
       try {
         applyRuntime(await invoke<NexusSettings>("get_settings"));
       } catch {
@@ -263,40 +269,19 @@ export function SettingsModule({ c }: { c?: NexusController }) {
   </>;
 
   return (
-    <div className="avs-module avs-settings w-full space-y-4">
+    <div className="avs-module avs-settings w-full space-y-4" data-tool-id={"settings."+page}>
       <ModuleHeader module="settings" title="Настройки и журнал" description="Оформление, интеграция с Windows и системные предупреждения" />
 
       <div className="avs-settings-workspace">
         <nav className="nexus-panel avs-settings-index" aria-label="Группы настроек">
           {([
-            ["appearance", "Оформление"], ["windows", "Запуск с Windows"],
+            ["appearance", "Оформление"], ["reports", "Автоэкспорт"], ["windows", "Запуск с Windows"],
             ["telemetry", "Телеметрия"], ["journal", "Журнал событий"], ["about", "О программе"],
           ] as const).map(([id, label]) => <button type="button" key={id} aria-current={page === id ? "page" : undefined} onClick={() => setPage(id)}>{label}</button>)}
         </nav>
         <div className="avs-settings-content">
-      <section hidden={page !== "appearance"} className="nexus-panel p-4" aria-labelledby="settings-effects-title">
-        <h3 id="settings-effects-title" className="mb-2.5 text-sm font-semibold">Визуальные эффекты</h3>
-        <div className="avs-appearance-grid" role="group" aria-label="Интенсивность оформления">
-          {([
-            ["full", "Сияние", "Усиленная подсветка"],
-            ["balanced", "Баланс", "Мягкое освещение"],
-            ["reduced", "Минимум", "Простые поверхности"],
-          ] as const).map(([mode, label, detail]) => (
-            <button type="button" key={mode} aria-pressed={effects === mode} onClick={() => {
-              try {
-                saveAuroraAppearance(mode);
-                setEffects(mode);
-                setAppearanceError("");
-              } catch {
-                setAppearanceError("Не удалось сохранить оформление в профиле приложения.");
-              }
-            }}>
-              <b>{label}</b><small>{detail}</small>
-            </button>
-          ))}
-        </div>
-        {appearanceError && <p role="alert" className="mt-2 text-xs text-rose-200">{appearanceError}</p>}
-      </section>
+      {page==="appearance"&&<AppearanceSettings/>}
+      {page==="reports"&&<AutoExportPanel/>}
 
       {settingsError && (
         <p role="alert" className="rounded-lg border border-rose-400/35 bg-rose-400/10 px-4 py-3 text-sm text-rose-200">{settingsError}</p>
@@ -421,7 +406,7 @@ export function SettingsModule({ c }: { c?: NexusController }) {
       </section>
 
       <section hidden={page !== "about"} className="avs-about nexus-panel" aria-label="О программе">
-        <img src="/aurora.svg" alt="" />
+        <img src={auroraMark} alt="" />
         <div><b>AURORA</b><small>Системные инструменты Windows{version ? ` · v${version}` : ""}</small></div>
       </section>
 

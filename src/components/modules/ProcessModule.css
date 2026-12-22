@@ -405,6 +405,16 @@ button.process-expander {
   overflow: hidden;
 }
 
+.process-inspector--tabbed {
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+}
+
+.process-inspector-tabs {
+  margin: 0.4rem 0.8rem 0;
+  justify-self: start;
+  flex-wrap: wrap;
+}
+
 .process-inspector--empty {
   min-height: 10rem;
 }

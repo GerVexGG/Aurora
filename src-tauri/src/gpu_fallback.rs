@@ -21,6 +21,8 @@ mod imp {
         pub vram_total_mb: Option<f32>,
         pub vram_used_mb: Option<f32>,
         pub is_software: bool,
+        pub shared_total_mb: Option<f32>,
+        pub feature_level: Option<&'static str>,
     }
 
     pub struct GpuPdhSampler {
@@ -274,7 +276,66 @@ mod imp {
         }
     }
 
+    #[link(name = "d3d11")]
+    unsafe extern "system" {
+        fn D3D11CreateDevice(
+            adapter: *mut std::ffi::c_void,
+            driver_type: u32,
+            software: isize,
+            flags: u32,
+            levels: *const u32,
+            count: u32,
+            sdk: u32,
+            device: *mut *mut std::ffi::c_void,
+            level: *mut u32,
+            context: *mut *mut std::ffi::c_void,
+        ) -> i32;
+    }
+
+    fn direct3d_feature_level(
+        adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter1,
+    ) -> Option<&'static str> {
+        const LEVELS: [u32; 7] = [0xb100, 0xb000, 0xa100, 0xa000, 0x9300, 0x9200, 0x9100];
+        let mut level = 0;
+        // Query the bound adapter without allocating a device, swap chain or context.
+        let result = unsafe {
+            D3D11CreateDevice(
+                adapter.as_raw(),
+                0,
+                0,
+                0,
+                LEVELS.as_ptr(),
+                LEVELS.len() as u32,
+                7,
+                std::ptr::null_mut(),
+                &mut level,
+                std::ptr::null_mut(),
+            )
+        };
+        if result < 0 {
+            return None;
+        }
+        match level {
+            0xb100 => Some("11_1"),
+            0xb000 => Some("11_0"),
+            0xa100 => Some("10_1"),
+            0xa000 => Some("10_0"),
+            0x9300 => Some("9_3"),
+            0x9200 => Some("9_2"),
+            0x9100 => Some("9_1"),
+            _ => None,
+        }
+    }
+
     pub fn query_dxgi_gpus() -> Vec<DxgiAdapterTelemetry> {
+        query_dxgi(false)
+    }
+
+    pub fn query_dxgi_diagnostics() -> Vec<DxgiAdapterTelemetry> {
+        query_dxgi(true)
+    }
+
+    fn query_dxgi(diagnostics: bool) -> Vec<DxgiAdapterTelemetry> {
         let mut results = Vec::new();
         unsafe {
             let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
@@ -298,7 +359,7 @@ mod imp {
                 };
 
                 let mut used_mb = None;
-                if let Ok(adapter3) = adapter.cast::<IDXGIAdapter3>() {
+                if !diagnostics && let Ok(adapter3) = adapter.cast::<IDXGIAdapter3>() {
                     let mut mem_info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
                     if adapter3
                         .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut mem_info)
@@ -314,11 +375,19 @@ mod imp {
                     vendor: vendor_from_pci_id(desc.VendorId).to_string(),
                     vram_total_mb: total_mb,
                     vram_used_mb: used_mb,
+                    shared_total_mb: diagnostics
+                        .then_some(desc.SharedSystemMemory as f32 / (1024.0 * 1024.0)),
+                    feature_level: diagnostics
+                        .then(|| direct3d_feature_level(&adapter))
+                        .flatten(),
                     is_software,
                 });
             }
         }
 
+        if diagnostics {
+            return results;
+        }
         let hardware_only: Vec<_> = results.iter().filter(|g| !g.is_software).cloned().collect();
         if !hardware_only.is_empty() {
             hardware_only
@@ -463,6 +532,8 @@ mod imp {
         pub vram_total_mb: Option<f32>,
         pub vram_used_mb: Option<f32>,
         pub is_software: bool,
+        pub shared_total_mb: Option<f32>,
+        pub feature_level: Option<&'static str>,
     }
     pub struct GpuPdhSampler;
     impl GpuPdhSampler {
@@ -492,9 +563,15 @@ mod imp {
     }
 }
 
+#[cfg(windows)]
+pub(crate) use imp::query_dxgi_diagnostics;
 #[cfg(test)]
 pub(crate) use imp::{DxgiAdapterTelemetry, enrich_gpus_with_dxgi_list};
 pub use imp::{GpuPdhSampler, enrich_gpus, is_hvci_enabled};
+#[cfg(not(windows))]
+pub(crate) fn query_dxgi_diagnostics() -> Vec<imp::DxgiAdapterTelemetry> {
+    Vec::new()
+}
 
 #[cfg(test)]
 mod tests {
@@ -507,6 +584,8 @@ mod tests {
             vendor: "NVIDIA".to_string(),
             vram_total_mb: Some(12288.0),
             vram_used_mb: Some(3072.0),
+            shared_total_mb: None,
+            feature_level: None,
             is_software: false,
         }];
 

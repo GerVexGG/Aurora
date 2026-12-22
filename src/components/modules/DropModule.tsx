@@ -1,3 +1,4 @@
+import { saveOutput } from "../toolbox/shared";
 import { useWorkspaceState } from "../../hooks/useWorkspaceState";
 import { ModuleHeader } from "../ui/ModuleHeader";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -60,7 +61,7 @@ function TransportSecurity() {
       <div className="nexus-drop-security__details">
         <strong>Открытый HTTP в локальной сети</strong>
         <p className="mt-1.5 leading-relaxed text-[var(--nexus-muted)]">
-          Код доступа ограничивает подключение к сеансу. Файлы и текст передаются без шифрования. Используйте AURORA Drop в доверенной сети.
+          Код доступа ограничивает подключение к сеансу. Файлы и текст передаются без шифрования. Используйте AURORA Drop в доверенной сети. На одну передачу файла отводится 120 секунд. Большой файл на медленном соединении может не уложиться в этот срок.
         </p>
       </div>
     </details>
@@ -129,6 +130,7 @@ export function DropModule({ c }: { c: NexusController }) {
         setSession(await invoke<DropSessionInfo>("start_drop_session"));
       } else {
         await invoke("stop_drop_session");
+        setTexts([]);
         setSession((last) => last && { ...last, is_running: false, token: "", url: "", qr_svg: "", transfer: null });
       }
       await refresh();
@@ -147,6 +149,15 @@ export function DropModule({ c }: { c: NexusController }) {
       setCopied(key);
       window.clearTimeout(copyTimer.current);
       copyTimer.current = window.setTimeout(() => setCopied(""), 1400);
+    } catch (err) {
+      setActionError(String(err));
+    }
+  }
+
+  async function saveText(text: string) {
+    setActionError("");
+    try {
+      await saveOutput("text", text, "Папка для принятого текста AURORA Drop");
     } catch (err) {
       setActionError(String(err));
     }
@@ -280,11 +291,13 @@ export function DropModule({ c }: { c: NexusController }) {
                     <div className="select-text whitespace-pre-wrap [overflow-wrap:anywhere] text-sm">{item.body}</div>
                     <div className="mt-1 text-xs tabular-nums text-[var(--nexus-muted)]">{item.received_at}</div>
                   </div>
+                  <button type="button" className="nexus-button" onClick={() => void saveText(item.body)}>Сохранить</button>
                   <CopyButton copied={copied === item.id} label="Копировать текст" onClick={() => void copy(item.body, item.id)} />
                 </li>)}
               </ul>
             )}
           </div>
+          {view === "texts" && <p className="px-4 text-xs">Текст доступен до завершения сеанса. Для сохранения или копирования используйте кнопку сообщения.</p>}
           {session?.save_dir && <div className="truncate border-t border-[var(--nexus-line)] px-4 py-2.5 text-xs text-[var(--nexus-muted)]" title={session.save_dir}>{session.save_dir}</div>}
         </section>
       </div>
